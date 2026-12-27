@@ -1,9 +1,15 @@
 #!/bin/sh
 # F50 伴侣界面（简洁首页 / f50app 接口 / PWA / 高级模式补丁）的幂等重放。
 # 由 /etc/f50pro-local/apply.sh 在开机或 addon 同步后调用；可单独重复执行。
-set -u
+set -eu
+stage=""
+trap 'if [ -n "$stage" ]; then rm -f "$stage"; fi' EXIT
 SRC=/etc/f50pro-local/files
-NEED_RPCD=0
+PENDING=/run/f50pro-local
+mkdir -p "$PENDING"
+regular_target() {
+    [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
+}
 NEED_MENU=0
 
 for rel in \
@@ -17,31 +23,50 @@ for rel in \
     www/luci-static/f50app/icon-192.png \
     www/luci-static/f50app/icon-512.png \
     www/luci-static/f50app/mode-toggle.js; do
-    [ -f "$SRC/$rel" ] || continue
+    if [ ! -f "$SRC/$rel" ] || [ -L "$SRC/$rel" ] || ! regular_target "/$rel"; then
+        echo "f50pro-local: invalid source or destination for $rel" >&2
+        exit 1
+    fi
     case "$rel" in
         usr/libexec/rpcd/f50app) want_mode=755 ;;
         *) want_mode=644 ;;
     esac
-    chmod "$want_mode" "$SRC/$rel" 2>/dev/null || true
-    cur_mode=$(stat -c '%a' "/$rel" 2>/dev/null || echo "")
-    if [ ! -f "/$rel" ] || ! cmp -s "$SRC/$rel" "/$rel" || [ "$cur_mode" != "$want_mode" ]; then
+    chmod "$want_mode" "$SRC/$rel"
+    attrs=""
+    if [ -f "/$rel" ]; then attrs=$(stat -c '%a:%u:%g' "/$rel"); fi
+    if [ "$attrs" != "$want_mode:0:0" ] || ! cmp -s "$SRC/$rel" "/$rel"; then
         mkdir -p "$(dirname "/$rel")"
-        cp -f "$SRC/$rel" "/$rel.tmp.$$" && chown 0:0 "/$rel.tmp.$$" && chmod "$want_mode" "/$rel.tmp.$$" && mv -f "/$rel.tmp.$$" "/$rel"
+        stage="/$rel.tmp.$$"
+        cp -f "$SRC/$rel" "$stage"
+        chown 0:0 "$stage"
+        chmod "$want_mode" "$stage"
+        # Record the service action before rename so an interrupted apply can retry.
         case "$rel" in
-            usr/libexec/rpcd/f50app) NEED_RPCD=1 ;;
-            usr/share/rpcd/acl.d/*) NEED_RPCD=1 ;;
+            usr/libexec/rpcd/f50app) : > "$PENDING/companion-reload" ;;
+            usr/share/rpcd/acl.d/*) : > "$PENDING/companion-reload" ;;
             usr/share/luci/menu.d/*) NEED_MENU=1 ;;
         esac
+        mv -f "$stage" "/$rel"
+        stage=""
         logger -t f50pro-local "companion: applied /$rel (mode $want_mode)" || true
     fi
 done
 
 # 首次种子：设备档案（仅当文件不存在时写入，避免覆盖用户修改）
-mkdir -p /etc/f50app && chmod 700 /etc/f50app
-if [ ! -f /etc/f50app/devices.json ]; then
+mkdir -p /etc/f50app
+[ ! -L /etc/f50app ] && [ ! -L /etc/f50app/devices.json ] || exit 1
+chmod 700 /etc/f50app
+owner=$(stat -c '%u:%g' /etc/f50app)
+if [ "$owner" != 0:0 ]; then chown 0:0 /etc/f50app; fi
+if [ ! -e /etc/f50app/devices.json ]; then
     (umask 077; printf '{}\n' > /etc/f50app/devices.json)
-    chmod 600 /etc/f50app/devices.json
     logger -t f50pro-local "companion: seeded /etc/f50app/devices.json" || true
+fi
+[ -f /etc/f50app/devices.json ] || exit 1
+profile_attrs=$(stat -c '%a:%u:%g' /etc/f50app/devices.json)
+if [ "$profile_attrs" != 600:0:0 ]; then
+    chown 0:0 /etc/f50app/devices.json
+    chmod 600 /etc/f50app/devices.json
 fi
 
 # 主题侧栏：
@@ -69,6 +94,7 @@ fi
 # 高级运行看板：设备上未安装 f50pro-vowifi 时不要把默认数据卡预设误锁为「待核验」
 HOME_JS=/www/luci-static/resources/view/mu300/home.js
 if [ -f "$HOME_JS" ] && ! grep -q "F50 companion vowifi-absent" "$HOME_JS" && grep -q "var callVowifiStatus = rpc.declare({ object: 'f50pro-vowifi'" "$HOME_JS"; then
+    stage="$HOME_JS.tmp.$$"
     awk '
     /var callVowifiStatus = rpc\.declare\(\{ object: '\''f50pro-vowifi'\''/ {
         print "/* F50 companion vowifi-absent */"
@@ -94,7 +120,11 @@ if [ -f "$HOME_JS" ] && ! grep -q "F50 companion vowifi-absent" "$HOME_JS" && gr
         next
     }
     { print }
-    ' "$HOME_JS" > "$HOME_JS.tmp.$$" && chown 0:0 "$HOME_JS.tmp.$$" && chmod 644 "$HOME_JS.tmp.$$" && mv -f "$HOME_JS.tmp.$$" "$HOME_JS"
+    ' "$HOME_JS" > "$stage"
+    chown 0:0 "$stage"
+    chmod 644 "$stage"
+    mv -f "$stage" "$HOME_JS"
+    stage=""
     grep -q "F50 companion vowifi-absent" "$HOME_JS" && logger -t f50pro-local "companion: patched $HOME_JS (vowifi-absent)" || true
 fi
 
@@ -121,7 +151,12 @@ if [ -f "$COMMON_JS" ]; then
         logger -t f50pro-local "companion: patched $COMMON_JS (slotName)" || true
     fi
     if ! grep -q "'内置卡':" "$COMMON_JS" && grep -q "'内置 SIM':" "$COMMON_JS"; then
-        awk '/'\''内置 SIM'\'':/ { print; print "    '\''内置卡'\'': ['\''Built-in SIM'\'', '\''Dahili SIM'\''],"; print "    '\''外置卡'\'': ['\''External SIM'\'', '\''Harici SIM'\''],"; next } { print }' "$COMMON_JS" > "$COMMON_JS.tmp.$$" && chown 0:0 "$COMMON_JS.tmp.$$" && chmod 644 "$COMMON_JS.tmp.$$" && mv -f "$COMMON_JS.tmp.$$" "$COMMON_JS"
+        stage="$COMMON_JS.tmp.$$"
+        awk '/'\''内置 SIM'\'':/ { print; print "    '\''内置卡'\'': ['\''Built-in SIM'\'', '\''Dahili SIM'\''],"; print "    '\''外置卡'\'': ['\''External SIM'\'', '\''Harici SIM'\''],"; next } { print }' "$COMMON_JS" > "$stage"
+        chown 0:0 "$stage"
+        chmod 644 "$stage"
+        mv -f "$stage" "$COMMON_JS"
+        stage=""
         logger -t f50pro-local "companion: patched $COMMON_JS (i18n)" || true
     fi
 fi
@@ -143,5 +178,8 @@ if ! uci -q show rpcd | grep -q "username='f50app'"; then
 fi
 
 [ "$NEED_MENU" = 1 ] && rm -f /tmp/luci-indexcache* 2>/dev/null
-[ "$NEED_RPCD" = 1 ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+if [ -f "$PENDING/companion-reload" ]; then
+    /etc/init.d/rpcd reload >/dev/null 2>&1
+    rm -f "$PENDING/companion-reload"
+fi
 exit 0

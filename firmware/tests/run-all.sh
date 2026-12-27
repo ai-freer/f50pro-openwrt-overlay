@@ -46,6 +46,7 @@ grep -q 'lib/upgrade/keep.d/f50pro-local' firmware/etc/f50pro-local/apply.sh || 
 grep -qx '/etc/f50pro-local' "$KEEP_FILE" || { echo "ERROR: keep.d missing /etc/f50pro-local" >&2; exit 1; }
 grep -qx '/etc/f50app' "$KEEP_FILE" || { echo "ERROR: keep.d missing /etc/f50app" >&2; exit 1; }
 echo "Shell syntax OK"
+python3 -B firmware/tests/test-install.py
 
 echo "=== 2. JS syntax checks ==="
 for f in \
@@ -146,13 +147,13 @@ PY
 echo "=== 6. OpenClash DNS/IPv6 bypass tests (15 cases) ==="
 sh firmware/tests/test-dns.sh
 
-echo "=== 7. wifi_first IPv6 split-brain guard tests (11 cases) ==="
+echo "=== 7. Uplink switching, rollback and IPv6 guard (15 cases) ==="
 sh firmware/tests/test-wififirst-ipv6.sh
 
 echo "=== 7b. cell-guard 3G legacy-RAT & PDP-reject self-heal tests ==="
 sh firmware/tests/test-cell-guard.sh
 
-echo "=== 8. Security, logd & trusted-MAC whitelist tests (7 cases) ==="
+echo "=== 8. Security, logd & trusted-MAC whitelist tests ==="
 sh firmware/tests/test-security-hardening.sh
 
 echo "=== 9. Site-independent defaults ==="

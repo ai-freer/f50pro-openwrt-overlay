@@ -543,7 +543,13 @@ return view.extend({
 		function okTxt(x, okLabel, badLabel) { return x ? (x.ok ? okLabel : badLabel) : '—'; }
 		var directTxt = d ? (d.ok ? '通' : '不通' + (d.http_code && d.http_code !== '000' ? ' (' + esc(d.http_code) + ')' : '')) : '未验证';
 		var advice = p.advice || '';
-		if (d && !d.ok) {
+		if (d && d.passed === 1 && !d.ok) {
+			directTxt = '仅 1/2 通过';
+			advice = '一站未通过 HTTPS 正文校验，请复核目标和线路，暂不建议视频会议';
+		} else if (d && !d.ok && d.http_code === '200') {
+			directTxt = '正文或传输异常';
+			advice = '公网 HTTPS 正文或传输异常，暂不建议视频会议';
+		} else if (d && !d.ok) {
 			advice = '异常：公网 HTTPS 失败（HTTP ' + (d.http_code || '000') + '），不建议视频会议';
 		}
 		var camRows = camera

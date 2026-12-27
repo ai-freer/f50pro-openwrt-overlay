@@ -200,6 +200,10 @@ function makeView({ rpcImpl, confirmBox = async () => true, toast = () => {}, Si
     const badHtml = view.checkHtml(bad);
     assert(badHtml.includes('Wi-Fi 中继（Office）'));
     assert(badHtml.includes('公网直连</span><b>不通'));
+    for (const [passed, label] of [[1, '仅 1/2 通过'], [0, '正文或传输异常']]) {
+      const result = view.checkHtml({ ...bad, channels: { direct: { ok: false, http_code: '200', passed } } });
+      assert(result.includes(label) && result.includes('不建议视频会议') && !result.includes('适合视频会议'));
+    }
     assert(!badHtml.includes('适合视频会议') && badHtml.includes('不建议视频会议'));
     assert(!badHtml.includes('摄像头 A'), 'netcheck without camera must not show camera rows');
     // Camera compatibility & decoupling

@@ -118,14 +118,46 @@ function get_ping_stats(target, count) {
 	};
 }
 
+// Run both requests in parallel, with a per-transfer limit. No cookies,
+// redirects, user curlrc, saved bodies or proxy environment overrides.
+function start_https(url) {
+	return fs.popen("curl -q -s --noproxy '*' --max-filesize 16384 -m 5 " +
+		"-H 'Cache-Control: no-cache' -w '\\n%{http_code}' '" + url +
+		"?trial=" + time() + "' 2>/dev/null", 'r');
+}
+
+function finish_https(job, name) {
+	if (!job) return { name, ok:false, http_code:'000', reason:'transport' };
+	let raw = job.read('all') ?? '';
+	let rc = job.close();
+	let m = match(raw, /\n([0-9]{3})$/);
+	let code = m ? m[1] : '000';
+	let reason = 'ok';
+	if (rc !== 0 || !m || code == '000') reason = 'transport';
+	else if (code != '200') reason = 'http';
+	else {
+		let body = lc(substr(raw, 0, length(raw) - 4));
+		let valid = name == 'baidu'
+			? match(body, /(^|\n)user-agent:[ \t]*[^\r\n]+/) && match(body, /(^|\n)disallow:/)
+			: match(body, /(^|\n)h=www\.cloudflare\.com\r?(\n|$)/) &&
+			  match(body, /(^|\n)ts=[0-9]+/) && match(body, /(^|\n)tls=tls/);
+		if (!valid || match(body, /<(!doctype|html|form|script)/)) reason = 'body';
+	}
+	return { name, ok:reason == 'ok', http_code:code, reason };
+}
+
 function check_direct() {
-	let code = run_cmd("curl -s -o /dev/null -m 5 -w '%{http_code}' https://www.baidu.com/ 2>/dev/null; true").out;
-	if (!length(code)) code = '000';
+	let a = start_https('https://www.baidu.com/robots.txt');
+	let b = start_https('https://www.cloudflare.com/cdn-cgi/trace');
+	let first = finish_https(a, 'baidu');
+	let second = finish_https(b, 'cloudflare');
 	let aaaa = run_cmd("nslookup -type=AAAA www.baidu.com 127.0.0.1 2>/dev/null | grep -E 'Address.*:' | grep -v '127\\.0\\.0\\.1' | wc -l").out;
 	return {
-		ok: (code == '200' || code == '301' || code == '302'),
-		http_code: code,
-		ipv6_aaaa_hits: int(aaaa ?? '0')
+		ok:first.ok && second.ok,
+		passed:(first.ok ? 1 : 0) + (second.ok ? 1 : 0),
+		targets:[first, second],
+		http_code:first.ok ? second.http_code : first.http_code,
+		ipv6_aaaa_hits:int(aaaa ?? '0')
 	};
 }
 
@@ -211,6 +243,10 @@ function evaluate_advice(ping, direct, uplink) {
 	if (!uplink || uplink.kind == 'none')
 		return '异常：当前无可用默认出口，不建议视频会议';
 	if (!direct || !direct.ok) {
+		if (direct?.passed == 1)
+			return '仅一站通过 HTTPS 正文校验，请复核另一站或线路，暂不建议视频会议';
+		if (direct?.http_code == '200')
+			return '公网 HTTPS 正文或传输异常，暂不建议视频会议';
 		if ((ping?.received ?? 0) > 0)
 			return sprintf('异常：Ping 可达但公网 HTTPS 失败（HTTP %s），不建议视频会议，请检查认证页、DNS 或切换线路', direct?.http_code ?? '000');
 		return '异常：公网连接无响应，不建议视频会议，请检查当前出口或切卡';

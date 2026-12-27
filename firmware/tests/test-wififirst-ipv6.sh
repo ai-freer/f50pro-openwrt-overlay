@@ -32,6 +32,7 @@ chmod 755 "$DISPATCH"
 # Mock flock (macOS lacks flock)
 cat > "$MOCK_BIN/flock" <<'EOF'
 #!/bin/sh
+[ "${FAIL_ROUTE_LOCK:-0}:$*" != "1:-w 10 5" ] || exit 1
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/flock"
@@ -54,10 +55,14 @@ touch "$kv"
 case "$cmd" in
     get)
         key="${1:-}"
-        awk -F= -v k="$key" '$1==k {print substr($0, length(k)+2); found=1; exit} END{exit (found?0:1)}' "$kv"
+        awk -F= -v k="$key" '$1==k {print substr($0, length(k)+2); found=1; exit} END{exit (found?0:1)}' "$kv" || exit 1
         ;;
     set)
         pair="${1:-}"
+        if [ -n "${FAIL_SET:-}" ] && [ "$pair" = "$FAIL_SET" ] && [ ! -f "$MOCK_STATE/failed" ]; then
+            touch "$MOCK_STATE/failed"
+            exit 1
+        fi
         key="${pair%%=*}"
         awk -F= -v k="$key" '$1!=k' "$kv" > "$kv.tmp" && mv "$kv.tmp" "$kv"
         printf '%s\n' "$pair" >> "$kv"
@@ -68,6 +73,13 @@ case "$cmd" in
         ;;
     commit)
         printf 'uci commit %s\n' "${1:-}" >> "$MOCK_STATE/actions.log"
+        if [ "${1:-}" = network ]; then
+            if [ "${FAIL_COMMIT:-0}" = 1 ] && [ ! -f "$MOCK_STATE/failed" ]; then
+                touch "$MOCK_STATE/failed"
+                exit 1
+            fi
+            cp "$kv" "$MOCK_STATE/persisted.kv" || exit 1
+        fi
         ;;
 esac
 exit 0
@@ -227,6 +239,12 @@ exit 0
 EOF
 chmod 755 "$MOCK_BIN/ifup"
 
+cat > "$MOCK_BIN/ifdown" <<'EOF'
+#!/bin/sh
+printf 'ifdown %s\n' "$*" >> "$MOCK_STATE/actions.log"
+EOF
+chmod 755 "$MOCK_BIN/ifdown"
+
 cat > "$MOCK_BIN/iw" <<'EOF'
 #!/bin/sh
 exit 0
@@ -327,6 +345,8 @@ export F50PRO_TEST_SIM_SHARED="$SIM_SHARED"
 export MU300_QUOTA_TOOL="$MU300_TEST_BIN/quota"
 export F50PRO_KEY_DISPATCH="$DISPATCH"
 export F50PRO_MODE_FILE="$TMP/etc-f50pro-data-mode"
+export F50PRO_UPLINK_GEN_FILE="$TMP/run/uplink-gen"
+export F50PRO_POLICY_FILE="$TMP/repeater-policy"
 export F50PRO_ROUTE_LOCK_FILE="$TMP/run/uplink-route.lock"
 export F50PRO_LOCK_FILE="$TMP/run/key-action.lock"
 export F50PRO_SYSFS_IPV6_CONF_DIR="$SYSFS"
@@ -542,4 +562,180 @@ RECON_MODE="$(sh "$WRAP_RECON" | tail -n 1)"
 [ "$RECON_MODE" = "cell_first" ] || fail "case11: expected cell_first after reconcile, got $RECON_MODE"
 echo "PASS case 11: reconcile_persisted_mode_with_uci clears stale wifi_only mode file after power cut"
 
-echo "ALL WIFI_FIRST IPV6 TESTS PASSED (11/11)"
+# Case 12: booting a legacy equal-metric pre-dial snapshot must not create
+# cell_first. Keep canonical dual snapshots, including intentionally equal
+# metrics without an exclusive flag, outside this compatibility repair.
+reset_dual_wake_env
+echo wifi_only > "$F50PRO_MODE_FILE"
+"$MOCK_BIN/uci" set network.wan.auto=1
+"$MOCK_BIN/uci" set network.wan.metric=10
+for fam in -4 -6; do
+    echo "default dev sipa_eth0" > "$STATE/route_${fam}_sipa_eth0"
+done
+WRAP_BOOT="$TMP/run-boot-guard.sh"
+sed '/^cmd=/,$d' "$DISPATCH" > "$WRAP_BOOT"
+cat >> "$WRAP_BOOT" <<'EOF'
+# Stop after boot routing reconciliation, before any SIM/modem work.
+ensure_data_sim_actual_marker() { exit 0; }
+cmd_boot_check
+EOF
+touch "$MU300_RUN/mu300-dual-radio-ready"
+sh "$WRAP_BOOT"
+[ "$(cat "$F50PRO_MODE_FILE")" = wifi_only ] || fail "case12: old wifi_only flag lost"
+[ "$(uci_get_mock network.wan.auto)" = 0 ] || fail "case12: reboot would auto-start cell"
+grep -q '^network.wan.auto=0$' "$STATE/persisted.kv" || fail "case12: restore was not committed"
+grep -q '^ifdown wan$' "$STATE/actions.log" || fail "case12: booted WAN still active"
+grep -q '^ifdown wan6$' "$STATE/actions.log" || fail "case12: booted WAN6 still active"
+[ ! -e "$STATE/route_-4_sipa_eth0" ] && [ ! -e "$STATE/route_-6_sipa_eth0" ] || fail "case12: leaked cell defaults"
+grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case12: missing exclusive guard"
+[ "$(cat "$SYSFS/sipa_eth0/accept_ra_defrtr")" = 0 ] || fail "case12: cell RA default not suppressed"
+: > "$STATE/actions.log"
+sh "$WRAP_BOOT"
+[ ! -s "$STATE/actions.log" ] || fail "case12: repeated boot mutated clean network config"
+rm -f "$F50PRO_MODE_FILE"
+"$MOCK_BIN/uci" set network.wan.auto=1
+[ "$(sh "$WRAP_RECON")" = cell_first ] || fail "case12: forced unmarked dual into exclusive mode"
+echo wifi_only > "$F50PRO_MODE_FILE"
+"$MOCK_BIN/uci" set network.wan.metric=50
+[ "$(sh "$WRAP_RECON")" = wifi_first ] && [ ! -e "$F50PRO_MODE_FILE" ] || fail "case12: lost explicit wifi_first"
+echo "PASS case 12: legacy interrupted pre-dial restores wifi_only and blocks both cellular IP families"
+
+# Case 13: execute the real cutover function with both hardware and every
+# external network action isolated. A simulated power cut discards staged
+# values and starts a fresh process from the last committed UCI snapshot.
+WRAP_SWITCH="$TMP/run-exclusive.sh"
+sed -e '/^cmd=/,$d' -e 's|/etc/init.d/packet_steering reload|:|' \
+    -e 's|/usr/libexec/f50pro-wifi-repeater.sh trigger_reload|:|' "$DISPATCH" > "$WRAP_SWITCH"
+cat >> "$WRAP_SWITCH" <<'EOF'
+apply_repeater_wifi_profile() { return 0; }
+read_switch_policy() { OLD_LINK_SLEEP_SEC=-1; UPLINK_SWITCH_MODE=exclusive_5g; }
+notify_vowifi_uplink_cutover() { :; }
+sync_active_resolv() { :; }
+led_notify_refresh() { :; }
+setsid() { :; }
+sleep() { :; }
+wan_is_ready_now() { [ -f "$MOCK_STATE/up-wan" ] && echo sipa_eth0; }
+wwan_is_ready_now() { [ -f "$MOCK_STATE/up-wwan" ] && echo 'phy0-sta0|192.0.2.2|192.0.2.1'; }
+ifup() {
+    [ "$(uci -q get "network.$1.disabled" || echo 0)" != 1 ] || exit 71
+    grep -q '^ubus network reload$' "$MOCK_STATE/actions.log" || exit 72
+    [ "$STOP_AT" != prepare ] || exit 51
+    [ "$STOP_AT" = unavailable ] || touch "$MOCK_STATE/up-$1"
+}
+route_lock_acquire() {
+    [ "$STOP_AT" != committed ] || exit 52
+    [ "$STOP_AT" != lock_fail ]
+}
+if apply_data_mode_internal "$1"; then exit 0; else exit 53; fi
+EOF
+setup_switch() {
+    reset_dual_wake_env
+    rm -f "$STATE"/up-* "$STATE/failed"
+    "$MOCK_BIN/uci" set network.wwan.disabled=0
+    case "$1" in
+        wifi_only) echo wifi_only > "$F50PRO_MODE_FILE" ;;
+        cell_only)
+            echo cell_only > "$F50PRO_MODE_FILE"
+            "$MOCK_BIN/uci" set network.wan.auto=1
+            "$MOCK_BIN/uci" set network.wan.metric=10
+            "$MOCK_BIN/uci" set network.wwan.defaultroute=0
+            "$MOCK_BIN/uci" set network.wwan.auto=0
+            "$MOCK_BIN/uci" set network.wwan.metric=50 ;;
+        wifi_first) "$MOCK_BIN/uci" set network.wan.auto=1 ;;
+        cell_first)
+            "$MOCK_BIN/uci" set network.wan.auto=1
+            "$MOCK_BIN/uci" set network.wan.metric=10
+            "$MOCK_BIN/uci" set network.wwan.metric=40 ;;
+    esac
+    if [ -n "${2:-}" ]; then
+        "$MOCK_BIN/uci" set "network.$2.disabled=1"
+        "$MOCK_BIN/uci" set "network.$2.auto=1"
+    fi
+    cp "$STATE/uci.kv" "$STATE/persisted.kv"
+}
+switch_snapshot() {
+    local rc=0 actual
+    STOP_AT="$1" sh "$WRAP_SWITCH" "$2" || rc=$?
+    [ "$rc" -eq "$3" ] || fail "case13: $1 -> $2 expected return $3, got $rc"
+    cp "$STATE/persisted.kv" "$STATE/uci.kv"
+    actual="$(sh "$WRAP_RECON")"
+    [ "$actual" = "$4" ] || fail "case13: $1 -> $2 expected $4 after restart, got $actual"
+}
+for from in wifi_only cell_only wifi_first cell_first; do
+    case "$from" in
+        wifi_only|wifi_first) target=cell_only ;;
+        cell_only|cell_first) target=wifi_only ;;
+    esac
+    setup_switch "$from"
+    switch_snapshot prepare "$target" 51 "$from"
+    ! grep -q '^uci commit network$' "$STATE/actions.log" || fail "case13: premature network commit"
+    setup_switch "$from"
+    switch_snapshot committed "$target" 52 "$target"
+    setup_switch "$from"
+    switch_snapshot complete "$target" 0 "$target"
+    [ "$(cat "$F50PRO_MODE_FILE")" = "$target" ] || fail "case13: target not persisted"
+done
+for disabled in wan wwan; do
+    case "$disabled" in
+        wan) from=wifi_only; target=cell_only ;;
+        wwan) from=cell_only; target=wifi_only ;;
+    esac
+    setup_switch "$from" "$disabled"
+    switch_snapshot prepare "$target" 51 "$from"
+    [ "$(uci_get_mock "network.$disabled.auto")" = 0 ] || fail "case13: prepared interface might autostart"
+    setup_switch "$from" "$disabled"
+    switch_snapshot complete "$target" 0 "$target"
+done
+echo "PASS case 13: pre-dial and post-commit power cuts retain the original or complete target policy"
+
+# Case 14: timeouts, a rejected UCI write, a failed commit and a late lock
+# failure must keep both runtime mode and the next boot on the prior policy.
+for phase in unavailable lock_fail fail_write fail_commit; do
+    setup_switch wifi_only
+    echo previous > "$F50PRO_UPLINK_GEN_FILE"
+    case "$phase" in
+        # macOS sh can retain assignments on shell functions. Isolate fault injection.
+        fail_write) (export FAIL_SET=network.wwan.defaultroute=0; switch_snapshot "$phase" cell_only 53 wifi_only) ;;
+        fail_commit) (export FAIL_COMMIT=1; switch_snapshot "$phase" cell_only 53 wifi_only) ;;
+        *) switch_snapshot "$phase" cell_only 53 wifi_only ;;
+    esac
+    [ "$(uci_get_mock network.wan.auto)" = 0 ] || fail "case14: $phase failed to restore WAN"
+    [ "$(cat "$F50PRO_UPLINK_GEN_FILE")" = previous ] || fail "case14: $phase invalidated delayed teardown"
+    [ "$(uci_get_mock network.wwan.defaultroute)" = 1 ] || fail "case14: $phase failed to restore Wi-Fi"
+    grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case14: $phase did not restore guard"
+done
+echo "PASS case 14: cutover failures roll back instead of persisting a partial policy"
+
+# Case 15: explicit dual mode must preserve the exclusive marker, guard and
+# previous staged values when a write or commit fails.
+for phase in fail_write fail_commit lock_fail; do
+    setup_switch wifi_only
+    echo previous > "$F50PRO_UPLINK_GEN_FILE"
+    printf 'table inet f50pro_uplink_guard { iifname "sipa_eth*" drop }\n' > "$STATE/nft.rules"
+    echo 0 > "$SYSFS/sipa_eth0/accept_ra_defrtr"
+    "$MOCK_BIN/uci" set network.lan.pending=untouched
+    sort "$STATE/uci.kv" > "$STATE/initial.kv"
+    case "$phase" in
+        fail_write) FAIL_SET=network.wwan.metric=40 "$DISPATCH" route-mode cell_first > "$STATE/result" && fail "case15: write error reported success" ;;
+        fail_commit) FAIL_COMMIT=1 "$DISPATCH" route-mode cell_first > "$STATE/result" && fail "case15: commit error reported success" ;;
+        lock_fail) FAIL_ROUTE_LOCK=1 "$DISPATCH" route-mode cell_first > "$STATE/result" && fail "case15: route lock error reported success" ;;
+    esac
+    grep -q '"ok":0' "$STATE/result" || fail "case15: missing failure result"
+    [ "$(cat "$F50PRO_MODE_FILE")" = wifi_only ] || fail "case15: removed exclusive marker on error"
+    grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case15: removed guard on error"
+    [ "$(cat "$SYSFS/sipa_eth0/accept_ra_defrtr")" = 0 ] || fail "case15: enabled RA on error"
+    sort "$STATE/uci.kv" | cmp -s "$STATE/initial.kv" - || fail "case15: $phase corrupted staged UCI"
+    ! grep -q 'network.lan.pending' "$STATE/persisted.kv" || fail "case15: $phase committed unrelated edits"
+    ! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case15: $phase woke WAN"
+    [ "$(cat "$F50PRO_UPLINK_GEN_FILE")" = previous ] || fail "case15: $phase invalidated delayed teardown"
+    "$DISPATCH" sleep-old-link wifi_only previous
+    grep -q '^ifdown wan$' "$STATE/actions.log" || fail "case15: $phase suppressed prior teardown"
+done
+setup_switch wifi_only
+echo previous > "$F50PRO_UPLINK_GEN_FILE"
+"$DISPATCH" route-mode cell_first > "$STATE/result"
+[ "$(cat "$F50PRO_UPLINK_GEN_FILE")" != previous ] || fail "case15: successful switch kept old generation"
+"$DISPATCH" sleep-old-link wifi_only previous
+! grep -q '^ifdown wan$' "$STATE/actions.log" || fail "case15: stale delayed teardown ran after success"
+echo "PASS case 15: failed dual-mode writes preserve exclusive policy and unrelated UCI edits"
+echo "ALL WIFI_FIRST IPV6 TESTS PASSED (15/15)"

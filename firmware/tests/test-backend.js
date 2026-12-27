@@ -48,7 +48,7 @@ function makeEnv({
       }
       if (cmd.includes('f50pro-camera start')) cameraCalls.push(cmd);
       for (const [k, v] of Object.entries(popenMap)) {
-        if (cmd.includes(k)) return { read: () => v, close: () => 0 };
+        if (cmd.includes(k)) return typeof v === 'function' ? v() : { read: () => v, close: () => 0 };
       }
       return { read: () => '', close: () => 0 };
     }
@@ -262,7 +262,9 @@ function callApp(method, args, envOpts) {
 
 // 4. R03: f50pro-netcheck direct HTTPS veto + uplink label
 {
-  function runNet({ dev, mode, ssid, pingOut, curlCode }) {
+  const robots = 'User-agent: *\nDisallow: /private/\n';
+  const trace = 'h=www.cloudflare.com\nts=123.5\ntls=TLSv1.3\n';
+  function runNet({ dev, mode, ssid, pingOut, curlCode, a = robots, b = trace, codeB = curlCode, rcB = 0 }) {
     const env = makeEnv({
       popenMap: {
         'mu300-physical-sim': JSON.stringify({ active_card: 1, logical_cards: [3, 1], aliases: { '1': '测试卡 A', '3': '测试卡 C' } }),
@@ -270,7 +272,8 @@ function callApp(method, args, envOpts) {
         'mu300dash signal': JSON.stringify({ sig_src: 'nr', sig: { band: 78, rsrp: -95 } }),
         'f50pro-repeater status': JSON.stringify({ route_mode: mode, default_route: { dev }, sta: { connected: dev.includes('sta'), ssid } }),
         'ping -c': pingOut,
-        'curl -s': curlCode,
+        'www.baidu.com/robots.txt': a + '\n' + curlCode,
+        'www.cloudflare.com/cdn-cgi/trace': () => ({ read: () => b + '\n' + codeB, close: () => rcB }),
         'nslookup -type=AAAA': '0',
         'f50pro-homecheck': JSON.stringify({ ok: true, channel: { ok: true, reason: 'ok', text: '通' }, services: { ok: true, reason: 'ok', text: '服务 6/6 页可用' } }),
         'pidof clash': ''
@@ -290,6 +293,21 @@ function callApp(method, args, envOpts) {
   assert(rWifi.uplink.label.includes('Hotel-5G'));
   assert(rWifi.ping.advice.includes('非流量卡质量'), 'Wi-Fi uplink must disclaim not cellular quality');
 
+  assert.strictEqual(rWifi.channels.direct.passed, 2);
+  assert(!JSON.stringify(rWifi).includes('TLSv1.3'), 'never expose the trace body');
+  for (const [options, expected] of [
+    [{ a: '<html>portal</html>' }, 'body'],
+    [{ b: trace.replace('www.cloudflare.com', 'other.example') }, 'body'],
+    [{ a: '', b: '' }, 'body'], [{ b: trace + '<form>' }, 'body'],
+    [{ codeB: '301' }, 'http'], [{ curlCode: '302', codeB: '200' }, 'http'],
+    [{ rcB: 28 }, 'transport'], [{ codeB: '000' }, 'transport']
+  ]) {
+    const res = runNet({ dev: 'sipa_eth8', pingOut: goodPing, curlCode: '200', ...options });
+    assert.strictEqual(res.channels.direct.ok, false);
+    assert(res.channels.direct.targets.some(v => v.reason === expected));
+    assert(!res.ping.advice.includes('适合视频会议'));
+    assert(res.ping.advice.includes('不建议视频会议'));
+  }
   const rNone = runNet({ dev: '', mode: 'cell_only', ssid: '', pingOut: '100% packet loss', curlCode: '000' });
   assert.strictEqual(rNone.uplink.kind, 'none');
   assert(rNone.ping.advice.includes('无可用默认出口'));
