@@ -9,10 +9,11 @@ BIN="${MU300_BIN:-/opt/mu300/bin}"
 RUN="${MU300_RUN:-/run}"
 KEYS_RUN_DIR="${F50PRO_KEYS_RUN_DIR:-/run/f50pro-keys}"
 PROBE_STATE_FILE="$KEYS_RUN_DIR/probe-state.json"
-MODEM_LOCK_FILE="/run/f50pro-spactcard.lock"
+MODEM_LOCK_FILE="${F50PRO_MODEM_LOCK_FILE:-/run/f50pro-spactcard.lock}"
 REBOOT_BIN="${MU300_REBOOT:-/sbin/reboot}"
-LOCK_FILE="/run/f50pro-key-action.lock"
-LED_LOCK_FILE="/run/f50pro-led-flash.lock"
+LOCK_FILE="${F50PRO_LOCK_FILE:-/run/f50pro-key-action.lock}"
+LED_LOCK_FILE="${F50PRO_LED_LOCK_FILE:-/run/f50pro-led-flash.lock}"
+CARD_LIB="${F50PRO_CARD_LIB:-/opt/mu300/lib/f50pro-card.sh}"
 STATE_FILE="${F50PRO_STATE_FILE:-/etc/f50pro-valid-sims.json}"
 MODE_FILE="${F50PRO_MODE_FILE:-/etc/f50pro-data-mode}"
 POLICY_FILE="${F50PRO_POLICY_FILE:-/etc/f50pro-repeater-policy}"
@@ -449,7 +450,7 @@ card_label() {
 
 card_stack() {
     local board="$1" card="$2"
-    . /opt/mu300/lib/f50pro-card.sh
+    . "$CARD_LIB"
     local m
     m="$(f50pro_card_map "$board" "$card" 2>/dev/null || true)"
     [ -n "$m" ] && echo "${m%% *}" || echo ""
@@ -581,7 +582,7 @@ get_vowifi_protected_cards() {
     slots="$(get_vowifi_protected_slots)"
     [ -n "$slots" ] || return 0
     [ -n "$board" ] || return 0
-    . /opt/mu300/lib/f50pro-card.sh
+    . "$CARD_LIB"
     cards_str="$(f50pro_cards "$board" 2>/dev/null || true)"
     for c in $cards_str; do
         if is_card_vowifi_protected "$board" "$c"; then
@@ -1023,7 +1024,7 @@ cmd_probe_sims() {
         return 1
     fi
 
-    . /opt/mu300/lib/f50pro-card.sh
+    . "$CARD_LIB"
     cards_str="$(f50pro_cards "$board" 2>/dev/null || true)"
     [ -n "$cards_str" ] || { echo '{"ok":0,"error":"no_cards_layout"}'; return 1; }
 
@@ -2811,11 +2812,16 @@ apply_data_mode_internal() {
 
 # ==================== ATOMIC ACTIONS ====================
 
-ensure_cell_only_wan_up() {
-    local caller="${1:-self}"
-    [ "$(get_current_data_mode)" = "cell_only" ] || return 0
+ensure_cellular_wan_up() {
+    local caller="${1:-self}" allow_autostart_true="${2:-0}" cur_mode=""
+    cur_mode="$(get_current_data_mode)"
+    case "$cur_mode" in
+        cell_only|cell_first|wifi_first) ;;
+        *) return 0 ;;
+    esac
     [ ! -d "$RUN/unisoc-data-sim-switch" ] && [ ! -d "$RUN/unisoc-modem-lock-apply" ] && \
-        [ ! -e "$RUN/mu300/f50pro-switch-incomplete" ] && [ ! -e /run/mu300-mobile-data-manual-down ] || return 0
+        [ ! -e "$RUN/mu300/f50pro-switch-incomplete" ] && \
+        [ ! -e "$RUN/mu300-mobile-data-manual-down" ] && [ ! -e /run/mu300-mobile-data-manual-down ] || return 0
     [ "$(uci -q get network.wan.disabled || echo 0)" != "1" ] || return 0
     [ "$(uci -q get network.wan.auto || echo 1)" = "1" ] || return 0
     local wan_st wan_up wan_pending wan_auto
@@ -2824,7 +2830,11 @@ ensure_cell_only_wan_up() {
     wan_up="$(printf '%s' "$wan_st" | jsonfilter -e '@.up' 2>/dev/null || echo unknown)"
     wan_pending="$(printf '%s' "$wan_st" | jsonfilter -e '@.pending' 2>/dev/null || echo unknown)"
     wan_auto="$(printf '%s' "$wan_st" | jsonfilter -e '@.autostart' 2>/dev/null || echo unknown)"
-    [ "$wan_up" = "false" ] && [ "$wan_pending" = "false" ] && [ "$wan_auto" = "false" ] || return 0
+    if [ "$allow_autostart_true" = "1" ]; then
+        [ "$wan_up" = "false" ] && [ "$wan_pending" = "false" ] || return 0
+    else
+        [ "$wan_up" = "false" ] && [ "$wan_pending" = "false" ] && [ "$wan_auto" = "false" ] || return 0
+    fi
     local st board active_card stack active_res
     st="$(get_phys_status)"
     board="$(printf '%s' "$st" | jsonfilter -e '@.board_id' 2>/dev/null || true)"
@@ -2841,8 +2851,13 @@ ensure_cell_only_wan_up() {
         VALID:*) ;;
         *) return 0 ;;
     esac
-    log_msg "$caller: detected stranded down wan in cell_only (up=false, pending=false, autostart=false) with valid card $active_card; bringing up wan"
+    log_msg "$caller: detected stranded down wan in $cur_mode (up=false, pending=false, autostart=$wan_auto) with valid card $active_card; bringing up wan"
     ifup wan >/dev/null 2>&1 9>&- || log_msg "$caller: WARN ifup wan failed during recovery"
+}
+
+ensure_cell_only_wan_up() {
+    [ "$(get_current_data_mode)" = "cell_only" ] || return 0
+    ensure_cellular_wan_up "${1:-self}"
 }
 
 mounted_ready_cards() {
@@ -3748,7 +3763,11 @@ cmd_boot_check() {
     else
         cur_mode="$(get_current_data_mode)"
         _reconcile_boot_mode_and_profile "$cur_mode" 1
-        [ "$cur_mode" != "cell_only" ] || ensure_cell_only_wan_up "boot-check"
+        case "$cur_mode" in
+            cell_only|cell_first|wifi_first)
+                ensure_cellular_wan_up "boot-check"
+                ;;
+        esac
         log_msg "boot-check: valid non-VoWiFi SIMs present (count=$count), current mode=$cur_mode (switch_mode=$UPLINK_SWITCH_MODE)"
     fi
 }
@@ -3771,6 +3790,27 @@ cmd_refresh_qos() {
     else
         log_msg "refresh-qos: SIM QoS=${CELL_QOS_DL}/${CELL_QOS_UL}Mbps (rat=${CELL_QOS_RAT}), AP already optimal (${prev_band}/${prev_ht}/ch=${prev_ch})"
     fi
+}
+
+ensure_tailscale_dataplane_up() {
+    # Recover from netifd tearing down tailscale0 (proto='none') after network reload/restart,
+    # which leaves tailscaled Running while stripping IPv4 addr and table 52 routes.
+    [ -x /etc/init.d/tailscale ] && pidof tailscaled >/dev/null 2>&1 || return 0
+    local ts_state now_ts last_ts stamp="/run/f50pro-ts-heal.stamp"
+    ts_state="$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' 2>/dev/null || true)"
+    [ "$ts_state" = "Running" ] || return 0
+    if [ -n "$(ip -4 addr show dev tailscale0 2>/dev/null)" ] && [ -n "$(ip -4 route show table 52 2>/dev/null)" ]; then
+        return 0
+    fi
+    now_ts="$(date +%s 2>/dev/null || echo 0)"
+    last_ts="$(cat "$stamp" 2>/dev/null || echo 0)"
+    case "$last_ts" in ''|*[!0-9]*) last_ts=0 ;; esac
+    if [ "$now_ts" -gt 0 ] && [ "$last_ts" -gt 0 ] && [ $((now_ts - last_ts)) -lt 120 ]; then
+        return 0
+    fi
+    printf '%s\n' "$now_ts" > "$stamp" 2>/dev/null || true
+    log_msg "standby-guard: tailscaled Running but tailscale0 IPv4/table-52 missing; restarting tailscale"
+    /etc/init.d/tailscale restart >/dev/null 2>&1 9>&- || true
 }
 
 cmd_standby_guard() {
@@ -3798,6 +3838,7 @@ cmd_standby_guard() {
         # Never interfere while SIM switch or modem lock apply is running
         [ ! -d /run/unisoc-data-sim-switch ] && [ ! -d /run/unisoc-modem-lock-apply ] || continue
         ensure_uplink_guard_state
+        ensure_tailscale_dataplane_up
 
         if [ -e "$RUN/mu300/f50pro-switch-incomplete" ] && [ ! -d "$RUN/unisoc-data-sim-switch" ]; then
             log_msg "standby-guard: detected stale f50pro-switch-incomplete without active switch; reconciling via radio-on"
@@ -3812,33 +3853,34 @@ cmd_standby_guard() {
         cur_mode="$(get_current_data_mode)"
         now_ts="$(date +%s)"
 
-        if [ "$cur_mode" = "cell_only" ]; then
-            if [ "$(uci -q get network.wan.auto || echo 1)" = "1" ] &&
-               [ "$(uci -q get network.wan.disabled || echo 0)" != "1" ] &&
-               [ ! -e /run/mu300-mobile-data-manual-down ] &&
-               [ ! -e "$RUN/mu300/f50pro-switch-incomplete" ]; then
-                sg_wan_st="$(ubus -t 2 call network.interface.wan status 2>/dev/null || true)"
-                sg_up="$(printf '%s' "$sg_wan_st" | jsonfilter -e '@.up' 2>/dev/null || echo true)"
-                sg_pending="$(printf '%s' "$sg_wan_st" | jsonfilter -e '@.pending' 2>/dev/null || echo false)"
-                sg_auto="$(printf '%s' "$sg_wan_st" | jsonfilter -e '@.autostart' 2>/dev/null || echo true)"
-                if [ "$sg_up" = "false" ] && [ "$sg_pending" = "false" ] && [ "$sg_auto" = "false" ]; then
+        case "$cur_mode" in
+            cell_only|cell_first|wifi_first)
+                if [ "$(uci -q get network.wan.auto || echo 1)" = "1" ] &&
+                   [ "$(uci -q get network.wan.disabled || echo 0)" != "1" ] &&
+                   [ ! -e "$RUN/mu300-mobile-data-manual-down" ] &&
+                   [ ! -e /run/mu300-mobile-data-manual-down ] &&
+                   [ ! -e "$RUN/mu300/f50pro-switch-incomplete" ]; then
+                    sg_wan_st="$(ubus -t 2 call network.interface.wan status 2>/dev/null || true)"
+                    sg_up="$(printf '%s' "$sg_wan_st" | jsonfilter -e '@.up' 2>/dev/null || echo true)"
+                    sg_pending="$(printf '%s' "$sg_wan_st" | jsonfilter -e '@.pending' 2>/dev/null || echo false)"
+                    sg_auto="$(printf '%s' "$sg_wan_st" | jsonfilter -e '@.autostart' 2>/dev/null || echo true)"
+                    if [ "$sg_up" = "false" ] && [ "$sg_pending" = "false" ] && [ "$sg_auto" = "false" ]; then
+                        if acquire_lock; then
+                            ensure_cellular_wan_up "standby-guard"
+                            release_lock
+                        fi
+                    fi
+                fi
+                if [ "$cur_mode" = "cell_only" ] && [ $((now_ts - last_qos_check)) -ge 120 ]; then
+                    last_qos_check="$now_ts"
                     if acquire_lock; then
-                        ensure_cell_only_wan_up "standby-guard"
+                        cmd_refresh_qos || true
                         release_lock
                     fi
                 fi
-            fi
-            if [ $((now_ts - last_qos_check)) -ge 120 ]; then
-                last_qos_check="$now_ts"
-                if acquire_lock; then
-                    cmd_refresh_qos || true
-                    release_lock
-                fi
-            fi
-            continue
-        fi
-
-        # Mixed modes (wifi_first / cell_first): netifd manages both uplinks
+                continue
+                ;;
+        esac
         [ "$cur_mode" = "wifi_only" ] || continue
 
         # wifi_only mode: keep SIM RF in hot-standby
@@ -3983,6 +4025,11 @@ print(sprintf("%J\n", payload));
 
 apply_dual_uplink_mode() {
     local want_mode="$1" sta_net="" wan_m=10 wwan_m=40 sta_ssid="" sta_dis="0"
+    local dm_wan_st="" dm_wan_up="false" dm_wan_dev="" dm_wan_v4=""
+    if [ -e "$RUN/mu300/f50pro-switch-incomplete" ] && [ ! -d "$RUN/unisoc-data-sim-switch" ]; then
+        log_msg "dual-mode[$want_mode]: detected stale f50pro-switch-incomplete without active switch; running radio-on reconciliation"
+        "$BIN/mobile-data" radio-on >/dev/null 2>&1 9>&- || true
+    fi
     bump_uplink_gen >/dev/null
     rm -f "$MODE_FILE"
     apply_uplink_guard clear || true
@@ -4019,6 +4066,30 @@ print(net || "wwan");
         F50PRO_ASYNC_WIFI_RELOAD=1 apply_repeater_wifi_profile
     fi
     ubus call network reload >/dev/null 2>&1 9>&- || true
+    dm_wan_st="$(ubus -t 3 call network.interface.wan status 2>/dev/null || true)"
+    dm_wan_up="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.up' 2>/dev/null || echo false)"
+    if [ "$dm_wan_up" = "true" ]; then
+        ubus call network.interface.wan renew >/dev/null 2>&1 9>&- || true
+        dm_wan_dev="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.l3_device' 2>/dev/null || true)"
+        [ -n "$dm_wan_dev" ] || dm_wan_dev="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.device' 2>/dev/null || true)"
+        dm_wan_v4="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)"
+        if [ -n "$dm_wan_dev" ] && [ -n "$dm_wan_v4" ]; then
+            if route_lock_acquire; then
+                if [ "$(get_current_data_mode)" = "$want_mode" ] && [ -z "$(ip -4 route show default dev "$dm_wan_dev" 2>/dev/null || true)" ]; then
+                    ip -4 route replace default dev "$dm_wan_dev" metric "$wan_m" 2>/dev/null || true
+                    log_msg "dual-mode[$want_mode]: restored missing IPv4 default route via $dm_wan_dev (metric $wan_m)"
+                fi
+                route_lock_release
+            fi
+        fi
+        if [ "$want_mode" = "cell_first" ] || ! sta_has_live_default_route "" ""; then
+            if [ -f /tmp/resolv.conf.d/resolv.conf.auto ] && ! grep -q '^# Interface wan$' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null; then
+                sync_active_resolv wan
+            fi
+        fi
+    else
+        ensure_cellular_wan_up "dual-mode[$want_mode]" 1
+    fi
     reconcile_dual_uplink_ipv6 "" ""
     if [ "${F50PRO_NO_ASYNC_RS:-0}" != "1" ]; then
         ( sleep 2; "${F50PRO_KEY_DISPATCH:-/usr/libexec/f50pro-key-dispatch.sh}" reconcile-dual-ipv6 retry reload >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 9>&- 5>&- &

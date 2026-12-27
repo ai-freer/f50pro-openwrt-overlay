@@ -134,7 +134,7 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "39df14265271f9440a06181bea16476ab17fa34846c3029f38d397a615d5e358",
+      "sha256": "288fe0a542482214d860c22786f637c8f232d6f0d4b75a78031ced32eded8a36",
       "fragment": "LuCI page and theme template matches and replacement fragments"
     },
     "firmware/etc/f50pro-local/apply.sh": {
@@ -142,7 +142,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "7916e16b0da72e297d1ab6dbb82c5e9e0c975d091154d137312c384b07bfad09"
+      "sha256": "81f18d0c110d65b2f0bdb18a2f1bc014127e1dede0757c5eab97359b38b8b987"
     },
     "firmware/etc/f50pro-local/files/etc/hotplug.d/iface/97-f50pro-data-mode": {
       "scope": "modified image source",
@@ -165,6 +165,13 @@
         "mitnc"
       ],
       "sha256": "8a0ffc1ead2e59f14b47d244a71dc2cf84c3e15b492f1d60d5dc4556dae5f187"
+    },
+    "firmware/etc/f50pro-local/files/lib/upgrade/keep.d/f50pro-local": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "de4a28f340a125357333064e5ded18c597a2fa3648b57dedcc55c9702ec75ab6"
     },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-camera": {
       "scope": "project additions",
@@ -285,12 +292,12 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "3d47d2c0ce94abfd8afb05f986df818c6456360410520f00e87b2fed3e30c04b",
+      "sha256": "c000cb0a2c4b9a240670382b2f1467899db61fa198b6e0150a0d22d05c7252d2",
       "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
       "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
       "component": "keys-led",
       "component_version": "1.2.21-hardened",
-      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护。",
+      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒与 Tailscale 数据面自愈。",
       "ordered_equal_lines": 3839,
       "addon_path": "/addons/packs/keys-led/files/usr/libexec/f50pro-key-dispatch.sh"
     },
@@ -545,7 +552,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "513802f2a423bb088f5727c40bff56b07a7f4fc2458f14c240afee22b3cbe161"
+      "sha256": "a876566c8dcbd7decd0628d028f05e58b771f789d1132c34627e579d408e476e"
     },
     "firmware/tests/test-backend.js": {
       "scope": "offline tests or synthetic data",
@@ -601,7 +608,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "e55f5c74e28ea36030ba0db4e905b2925e259c9527a2e9f0c02a464521353294"
+      "sha256": "68fcd99b14254823ec1ab24d3b2c8e14c65c446b98f12a84dd89cc3eda75af5a"
     },
     "firmware/tests/ucode-sim.js": {
       "scope": "offline tests or synthetic data",

@@ -44,15 +44,95 @@ exit 0
 EOF
 chmod 755 "$MOCK_BIN/logger"
 
-# Mock uci
+# Mock uci (get/set/delete/commit backed by $MOCK_STATE/uci.kv)
 cat > "$MOCK_BIN/uci" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-q" ]; then shift; fi
-[ "${1:-}" = "get" ] || exit 0
-key="${2:-}"
-awk -F= -v k="$key" '$1==k {print $2; found=1; exit} END{exit (found?0:1)}' "$MOCK_STATE/uci.kv"
+cmd="${1:-}"; shift || true
+kv="$MOCK_STATE/uci.kv"
+touch "$kv"
+case "$cmd" in
+    get)
+        key="${1:-}"
+        awk -F= -v k="$key" '$1==k {print substr($0, length(k)+2); found=1; exit} END{exit (found?0:1)}' "$kv"
+        ;;
+    set)
+        pair="${1:-}"
+        key="${pair%%=*}"
+        awk -F= -v k="$key" '$1!=k' "$kv" > "$kv.tmp" && mv "$kv.tmp" "$kv"
+        printf '%s\n' "$pair" >> "$kv"
+        ;;
+    delete)
+        key="${1:-}"
+        awk -F= -v k="$key" '$1!=k' "$kv" > "$kv.tmp" && mv "$kv.tmp" "$kv"
+        ;;
+    commit)
+        printf 'uci commit %s\n' "${1:-}" >> "$MOCK_STATE/actions.log"
+        ;;
+esac
+exit 0
 EOF
 chmod 755 "$MOCK_BIN/uci"
+
+# Mock jsonfilter via python3
+cat > "$MOCK_BIN/jsonfilter" <<'EOF'
+#!/bin/sh
+exec python3 -c '
+import json, re, sys
+expr = None
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-e" and i + 1 < len(args):
+        expr = args[i + 1]
+        i += 2
+    else:
+        i += 1
+if not expr:
+    sys.exit(1)
+try:
+    data = json.loads(sys.stdin.read() or "null")
+except Exception:
+    sys.exit(1)
+if not expr.startswith("@"):
+    sys.exit(1)
+rest = expr[1:]
+cur = data
+while rest:
+    m = re.match(r"\.([A-Za-z0-9_-]+)", rest)
+    if m:
+        key = m.group(1)
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+            rest = rest[m.end():]
+            continue
+        sys.exit(1)
+    m = re.match(r"\[\"([^\"]+)\"\]", rest)
+    if m:
+        key = m.group(1)
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+            rest = rest[m.end():]
+            continue
+        sys.exit(1)
+    m = re.match(r"\[([0-9]+)\]", rest)
+    if m:
+        idx = int(m.group(1))
+        if isinstance(cur, list) and 0 <= idx < len(cur):
+            cur = cur[idx]
+            rest = rest[m.end():]
+            continue
+        sys.exit(1)
+    sys.exit(1)
+if cur is None:
+    sys.exit(1)
+if isinstance(cur, bool):
+    print("true" if cur else "false")
+else:
+    print(cur)
+' "$@"
+EOF
+chmod 755 "$MOCK_BIN/jsonfilter"
 
 # Mock ip
 cat > "$MOCK_BIN/ip" <<'EOF'
@@ -68,6 +148,13 @@ if [ "${1:-}" = "route" ] && [ "${2:-}" = "show" ] && [ "${3:-}" = "default" ] &
     dev="$5"
     f="$MOCK_STATE/route_${fam}_${dev}"
     [ -s "$f" ] && cat "$f"
+    exit 0
+fi
+if [ "${1:-}" = "route" ] && [ "${2:-}" = "replace" ] && [ "${3:-}" = "default" ] && [ "${4:-}" = "dev" ]; then
+    dev="$5"
+    shift 5
+    printf 'default dev %s %s\n' "$dev" "$*" > "$MOCK_STATE/route_${fam}_${dev}"
+    printf 'ip %s route replace default dev %s %s\n' "$fam" "$dev" "$*" >> "$MOCK_STATE/actions.log"
     exit 0
 fi
 if [ "${1:-}" = "route" ] && [ "${2:-}" = "flush" ] && [ "${3:-}" = "default" ] && [ "${4:-}" = "dev" ]; then
@@ -112,15 +199,132 @@ exit 0
 EOF
 chmod 755 "$MOCK_BIN/rs-helper"
 
-# Mock ubus (used by 97-f50pro-data-mode wwan gw cache)
+# Mock ubus (supports wan status/renew and network reload)
 cat > "$MOCK_BIN/ubus" <<'EOF'
 #!/bin/sh
+if [ "${1:-}" = "-t" ]; then shift 2; fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network.interface.wan" ] && [ "${3:-}" = "status" ]; then
+    [ -s "$MOCK_STATE/wan_status.json" ] && cat "$MOCK_STATE/wan_status.json" || exit 1
+    exit 0
+fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network.interface.wan" ] && [ "${3:-}" = "renew" ]; then
+    echo "ubus wan renew" >> "$MOCK_STATE/actions.log"
+    exit 0
+fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network" ] && [ "${3:-}" = "reload" ]; then
+    echo "ubus network reload" >> "$MOCK_STATE/actions.log"
+    exit 0
+fi
 exit 1
 EOF
 chmod 755 "$MOCK_BIN/ubus"
 
+# Mock ifup / iw / killall
+cat > "$MOCK_BIN/ifup" <<'EOF'
+#!/bin/sh
+printf 'ifup %s\n' "$*" >> "$MOCK_STATE/actions.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/ifup"
+
+cat > "$MOCK_BIN/iw" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/iw"
+
+cat > "$MOCK_BIN/killall" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/killall"
+
+# Mock mu300 helpers and Board 6 card mapping
+MU300_TEST_BIN="$TMP/mu300-bin"
+SIM_SHARED="$TMP/sim-shared"
+mkdir -p "$MU300_TEST_BIN" "$SIM_SHARED"
+mkfifo "$SIM_SHARED/cmd"
+
+cat > "$TMP/card.sh" <<'EOF'
+f50pro_card_map() {
+    case "${1:-}:${2:-}" in
+        6:3) echo "0 ext" ;;
+        6:1) echo "1 int" ;;
+        *) return 1 ;;
+    esac
+}
+EOF
+
+cat > "$MU300_TEST_BIN/mu300-physical-sim" <<'EOF'
+#!/bin/sh
+if [ -s "$MOCK_STATE/phys_status.json" ]; then
+    cat "$MOCK_STATE/phys_status.json"
+else
+    echo '{"ready":true,"board_id":6,"active_card":3,"logical_cards":[3,1]}'
+fi
+EOF
+chmod 755 "$MU300_TEST_BIN/mu300-physical-sim"
+
+cat > "$MU300_TEST_BIN/mu300-sim-env" <<'EOF'
+mu300_sim_env() {
+    MU300_SIM_SHARED="$F50PRO_TEST_SIM_SHARED"
+    return 0
+}
+EOF
+chmod 755 "$MU300_TEST_BIN/mu300-sim-env"
+
+cat > "$MU300_TEST_BIN/mu300-at" <<'EOF'
+#!/bin/sh
+cmd=""
+for a in "$@"; do cmd="$a"; done
+case "$cmd" in
+    *"+CPIN?"*)
+        echo "+CPIN: READY"
+        echo "OK"
+        ;;
+    *"+CEREG?"*)
+        if [ -s "$MOCK_STATE/at_reg.txt" ]; then
+            cat "$MOCK_STATE/at_reg.txt"
+        else
+            echo "+C5GREG: 0,1"
+            echo "OK"
+        fi
+        ;;
+    *"+COPS?"*)
+        echo '+COPS: 0,2,"46006",11'
+        echo "OK"
+        ;;
+    *"+CRSM"*)
+        echo "ERROR"
+        ;;
+    *)
+        echo "OK"
+        ;;
+esac
+EOF
+chmod 755 "$MU300_TEST_BIN/mu300-at"
+
+cat > "$MU300_TEST_BIN/mu300-radio-allowed" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MU300_TEST_BIN/mu300-radio-allowed"
+
+cat > "$MU300_TEST_BIN/quota" <<'EOF'
+#!/bin/sh
+rc="$(cat "$MOCK_STATE/quota_rc" 2>/dev/null || echo 0)"
+exit "$rc"
+EOF
+chmod 755 "$MU300_TEST_BIN/quota"
+
 export PATH="$MOCK_BIN:$PATH"
 export MOCK_STATE="$STATE"
+export MU300_BIN="$MU300_TEST_BIN"
+export MU300_RUN="$TMP/run"
+export F50PRO_CARD_LIB="$TMP/card.sh"
+export F50PRO_MODEM_LOCK_FILE="$TMP/run/spactcard.lock"
+export F50PRO_TEST_SIM_SHARED="$SIM_SHARED"
+export MU300_QUOTA_TOOL="$MU300_TEST_BIN/quota"
 export F50PRO_KEY_DISPATCH="$DISPATCH"
 export F50PRO_MODE_FILE="$TMP/etc-f50pro-data-mode"
 export F50PRO_ROUTE_LOCK_FILE="$TMP/run/uplink-route.lock"
@@ -208,4 +412,115 @@ sh "$WRAP"
 grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case5: ensure_uplink_guard_state must upgrade standby table to full wifi_only guard"
 echo "PASS case 5: wifi_first_v6_standby -> wifi_only upgrades to full wifi_only guard"
 
-echo "ALL WIFI_FIRST IPV6 TESTS PASSED (5/5)"
+reset_dual_wake_env() {
+    rm -f "$F50PRO_MODE_FILE" "$STATE/nft.rules" "$STATE/ip_flush.log" "$STATE/rs.log" \
+        "$STATE/logger.log" "$STATE/actions.log" "$STATE/at_reg.txt" "$STATE/quota_rc" \
+        "$STATE/route_-4_phy0-sta0" "$STATE/route_-6_phy0-sta0" \
+        "$STATE/route_-4_sipa_eth0" "$STATE/route_-6_sipa_eth0" \
+        "$MU300_RUN/mu300-mobile-data-manual-down" "$MU300_RUN/mu300/f50pro-switch-incomplete"
+    : > "$STATE/actions.log"
+    echo 0 > "$STATE/quota_rc"
+    echo 1 > "$SYSFS/sipa_eth0/accept_ra_defrtr"
+    cat > "$STATE/uci.kv" <<'EOF'
+wireless.wwan_sta.network=wwan
+wireless.wwan_sta.disabled=0
+network.wan.disabled=0
+network.wan.auto=0
+network.wwan.defaultroute=1
+network.wan.metric=50
+network.wwan.metric=10
+unisoc_modem.main.allow_roaming0=0
+unisoc_modem.main.allow_roaming1=0
+f50pro_keys.main.led_feedback=0
+EOF
+    echo '{"up":false,"pending":false,"autostart":false}' > "$STATE/wan_status.json"
+}
+
+uci_get_mock() {
+    awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$STATE/uci.kv"
+}
+
+# Case 6: wifi_only (wan stranded down) -> route-mode cell_first wakes wan with ifup wan
+reset_dual_wake_env
+echo "wifi_only" > "$F50PRO_MODE_FILE"
+printf 'table inet f50pro_uplink_guard { iifname "sipa_eth*" drop }\n' > "$STATE/nft.rules"
+echo 0 > "$SYSFS/sipa_eth0/accept_ra_defrtr"
+OUT="$("$DISPATCH" route-mode cell_first)"
+printf '%s' "$OUT" | grep -q '"ok":1' || fail "case6: expected ok:1, got $OUT"
+[ ! -e "$F50PRO_MODE_FILE" ] || fail "case6: expected MODE_FILE removed"
+[ "$(uci_get_mock network.wan.metric)" = "10" ] || fail "case6: expected wan.metric=10"
+[ "$(uci_get_mock network.wwan.metric)" = "40" ] || fail "case6: expected wwan.metric=40"
+[ ! -s "$STATE/nft.rules" ] || fail "case6: expected uplink guard cleared"
+[ "$(cat "$SYSFS/sipa_eth0/accept_ra_defrtr")" = "1" ] || fail "case6: expected accept_ra_defrtr=1"
+grep -q '^ifup wan$' "$STATE/actions.log" || fail "case6: expected ifup wan to wake stranded bearer"
+echo "PASS case 6: wifi_only -> route-mode cell_first clears guard and wakes stranded wan"
+
+# Case 7: wifi_first with Wi-Fi disconnected and wan stranded down -> wakes cellular failover
+reset_dual_wake_env
+OUT="$("$DISPATCH" route-mode wifi_first)"
+printf '%s' "$OUT" | grep -q '"ok":1' || fail "case7: expected ok:1, got $OUT"
+[ "$(uci_get_mock network.wan.metric)" = "50" ] || fail "case7: expected wan.metric=50"
+[ "$(uci_get_mock network.wwan.metric)" = "10" ] || fail "case7: expected wwan.metric=10"
+grep -q '^ifup wan$' "$STATE/actions.log" || fail "case7: expected ifup wan for standby failover"
+echo "PASS case 7: route-mode wifi_first wakes stranded cellular failover wan"
+
+# Case 8: guardrails block ifup wan (pending, manual-down, roaming blocked, quota exceeded)
+# 8a: pending=true
+reset_dual_wake_env
+echo '{"up":false,"pending":true,"autostart":true}' > "$STATE/wan_status.json"
+"$DISPATCH" route-mode cell_first >/dev/null
+! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8a: pending=true must not trigger ifup wan"
+# 8b: manual-down marker
+reset_dual_wake_env
+touch "$MU300_RUN/mu300-mobile-data-manual-down"
+"$DISPATCH" route-mode cell_first >/dev/null
+! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8b: manual-down must not trigger ifup wan"
+# 8c: roaming blocked (slot 0, +C5GREG: 0,5, allow_roaming0=0)
+reset_dual_wake_env
+printf '+C5GREG: 0,5\nOK\n' > "$STATE/at_reg.txt"
+"$DISPATCH" route-mode cell_first >/dev/null
+! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8c: roaming blocked must not trigger ifup wan"
+# 8d: quota exceeded (rc=9)
+reset_dual_wake_env
+echo 9 > "$STATE/quota_rc"
+"$DISPATCH" route-mode cell_first >/dev/null
+! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8d: quota exceeded must not trigger ifup wan"
+echo "PASS case 8: guardrails block ifup wan (pending, manual-down, roaming, quota)"
+
+# Case 9: wan already up=true with missing IPv4 default route -> renew + restore metric-10 default, no ifup wan
+reset_dual_wake_env
+echo "wifi_only" > "$F50PRO_MODE_FILE"
+echo '{"up":true,"pending":false,"autostart":true,"l3_device":"sipa_eth0","ipv4-address":[{"address":"198.51.100.2"}]}' > "$STATE/wan_status.json"
+OUT="$("$DISPATCH" route-mode cell_first)"
+printf '%s' "$OUT" | grep -q '"ok":1' || fail "case9: expected ok:1, got $OUT"
+! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case9: up=true must not call ifup wan"
+grep -q '^ubus wan renew$' "$STATE/actions.log" || fail "case9: up=true must call wan renew"
+grep -q 'metric 10' "$STATE/route_-4_sipa_eth0" || fail "case9: expected IPv4 default route restored with metric 10"
+echo "PASS case 9: route-mode cell_first with up=true renews and restores missing IPv4 default route"
+
+# Case 10: standby-guard semantics for wifi_first (autostart=true yields to netifd; autostart=false wakes wan)
+reset_dual_wake_env
+cat > "$STATE/uci.kv" <<'EOF'
+wireless.wwan_sta.network=wwan
+wireless.wwan_sta.disabled=0
+network.wan.disabled=0
+network.wan.auto=1
+network.wwan.defaultroute=1
+network.wan.metric=50
+network.wwan.metric=10
+unisoc_modem.main.allow_roaming0=0
+unisoc_modem.main.allow_roaming1=0
+f50pro_keys.main.led_feedback=0
+EOF
+WRAP_WAKE="$TMP/run-wake-check.sh"
+sed '$d' "$DISPATCH" | sed '/^cmd=/,$d' > "$WRAP_WAKE"
+printf '\nensure_cellular_wan_up "standby-guard"\n' >> "$WRAP_WAKE"
+echo '{"up":false,"pending":false,"autostart":true}' > "$STATE/wan_status.json"
+sh "$WRAP_WAKE"
+! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case10a: autostart=true must yield to netifd"
+echo '{"up":false,"pending":false,"autostart":false}' > "$STATE/wan_status.json"
+sh "$WRAP_WAKE"
+grep -q '^ifup wan$' "$STATE/actions.log" || fail "case10b: autostart=false in wifi_first must wake stranded wan"
+echo "PASS case 10: standby-guard yields when autostart=true and wakes stranded wan when autostart=false"
+
+echo "ALL WIFI_FIRST IPV6 TESTS PASSED (10/10)"

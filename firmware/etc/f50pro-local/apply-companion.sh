@@ -18,16 +18,21 @@ for rel in \
     www/luci-static/f50app/icon-512.png \
     www/luci-static/f50app/mode-toggle.js; do
     [ -f "$SRC/$rel" ] || continue
-    if [ ! -f "/$rel" ] || ! cmp -s "$SRC/$rel" "/$rel"; then
+    case "$rel" in
+        usr/libexec/rpcd/f50app) want_mode=755 ;;
+        *) want_mode=644 ;;
+    esac
+    chmod "$want_mode" "$SRC/$rel" 2>/dev/null || true
+    cur_mode=$(stat -c '%a' "/$rel" 2>/dev/null || echo "")
+    if [ ! -f "/$rel" ] || ! cmp -s "$SRC/$rel" "/$rel" || [ "$cur_mode" != "$want_mode" ]; then
         mkdir -p "$(dirname "/$rel")"
-        cp -f "$SRC/$rel" "/$rel.tmp.$$" && chown 0:0 "/$rel.tmp.$$" && mv -f "/$rel.tmp.$$" "/$rel"
+        cp -f "$SRC/$rel" "/$rel.tmp.$$" && chown 0:0 "/$rel.tmp.$$" && chmod "$want_mode" "/$rel.tmp.$$" && mv -f "/$rel.tmp.$$" "/$rel"
         case "$rel" in
-            usr/libexec/rpcd/f50app) chmod 755 "/$rel"; NEED_RPCD=1 ;;
-            usr/share/rpcd/acl.d/*) chmod 644 "/$rel"; NEED_RPCD=1 ;;
-            usr/share/luci/menu.d/*) chmod 644 "/$rel"; NEED_MENU=1 ;;
-            *) chmod 644 "/$rel" ;;
+            usr/libexec/rpcd/f50app) NEED_RPCD=1 ;;
+            usr/share/rpcd/acl.d/*) NEED_RPCD=1 ;;
+            usr/share/luci/menu.d/*) NEED_MENU=1 ;;
         esac
-        logger -t f50pro-local "companion: applied /$rel" || true
+        logger -t f50pro-local "companion: applied /$rel (mode $want_mode)" || true
     fi
 done
 

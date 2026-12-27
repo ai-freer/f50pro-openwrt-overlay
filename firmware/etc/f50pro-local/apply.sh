@@ -31,27 +31,32 @@ for rel in \
     usr/libexec/rpcd/f50app \
     www/luci-static/resources/view/mu300/simple.js \
     usr/sbin/u30pro-usb \
-    usr/sbin/f50pro-leds; do
+    usr/sbin/f50pro-leds \
+    lib/upgrade/keep.d/f50pro-local; do
     [ -f "$SRC/$rel" ] || continue
-    if [ ! -f "/$rel" ] || ! cmp -s "$SRC/$rel" "/$rel"; then
+    case "$rel" in
+        opt/mu300/bin/*|etc/init.d/*|etc/hotplug.d/iface/*|usr/libexec/rpcd/*|usr/sbin/*|usr/libexec/f50pro-key-dispatch.sh|usr/libexec/unisoc-modem/roaming)
+            want_mode=755 ;;
+        *)
+            want_mode=644 ;;
+    esac
+    chmod "$want_mode" "$SRC/$rel" 2>/dev/null || true
+    cur_mode=$(stat -c '%a' "/$rel" 2>/dev/null || echo "")
+    if [ ! -f "/$rel" ] || ! cmp -s "$SRC/$rel" "/$rel" || [ "$cur_mode" != "$want_mode" ]; then
         mkdir -p "$(dirname "/$rel")"
         cp -pf "$SRC/$rel" "/$rel.tmp.$$"
-        case "$rel" in
-            opt/mu300/bin/f50pro-card-profile|opt/mu300/bin/f50pro-cell-guard|opt/mu300/bin/f50pro-oc-bypass-sync|opt/mu300/bin/f50pro-netcheck|opt/mu300/bin/f50pro-homecheck|opt/mu300/bin/f50pro-camera|opt/mu300/bin/f50pro-plan-rollover|opt/mu300/bin/f50pro-security-sync|opt/mu300/bin/mu300-sms|etc/init.d/f50pro-cell-guard|etc/hotplug.d/iface/97-f50pro-data-mode|usr/libexec/f50pro-key-dispatch.sh|usr/libexec/rpcd/f50app|usr/sbin/u30pro-usb|usr/sbin/f50pro-leds)
-                chmod 755 "/$rel.tmp.$$" ;;
-            *)
-                chmod 644 "/$rel.tmp.$$" ;;
-        esac
+        chown 0:0 "/$rel.tmp.$$" 2>/dev/null || true
+        chmod "$want_mode" "/$rel.tmp.$$"
         mv -f "/$rel.tmp.$$" "/$rel"
         case "$rel" in
-            usr/share/ucode/mu300/dash.uc|usr/libexec/unisoc-modem/cpu-thermal.uc|usr/libexec/rpcd/mu300dash|usr/libexec/rpcd/f50app)
+            usr/share/ucode/mu300/dash.uc|usr/libexec/unisoc-modem/cpu-thermal.uc|usr/libexec/rpcd/*)
                 NEED_RPCD=1 ;;
             usr/libexec/unisoc-modem/traffic-core.uc)
                 NEED_TRAFFIC=1 ;;
             usr/sbin/f50pro-leds)
                 NEED_LEDS=1 ;;
         esac
-        logger -t f50pro-local "applied override /$rel" || true
+        logger -t f50pro-local "applied override /$rel (mode $want_mode)" || true
     fi
 done
 
@@ -84,7 +89,30 @@ fi
 if [ -x /opt/mu300/bin/f50pro-security-sync ]; then
     /opt/mu300/bin/f50pro-security-sync --all >/dev/null 2>&1 || true
 fi
+if [ -f /etc/rc.local ] && ! grep -q '/etc/f50pro-local/apply.sh' /etc/rc.local 2>/dev/null; then
+    awk '
+        /^exit 0[[:space:]]*$/ && !inserted {
+            print ""
+            print "# F50 Pro Local Overrides (self-healing replay after addon sync)"
+            print "if [ -x /etc/f50pro-local/apply.sh ]; then"
+            print "    /etc/f50pro-local/apply.sh >/tmp/f50pro-local-boot.log 2>&1 || true"
+            print "fi"
+            print ""
+            inserted=1
+        }
+        { print }
+    ' /etc/rc.local > /etc/rc.local.tmp.$$ && chmod 755 /etc/rc.local.tmp.$$ && mv -f /etc/rc.local.tmp.$$ /etc/rc.local
+    logger -t f50pro-local "restored /etc/f50pro-local/apply.sh hook in /etc/rc.local" || true
+fi
+
 if [ -x /usr/libexec/f50pro-key-dispatch.sh ]; then
     /usr/libexec/f50pro-key-dispatch.sh reconcile-dual-ipv6 >/dev/null 2>&1 || true
+fi
+if [ -x /etc/init.d/tailscale ] && pidof tailscaled >/dev/null 2>&1; then
+    ts_state="$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' 2>/dev/null || true)"
+    if [ "$ts_state" = "Running" ] && { [ -z "$(ip -4 addr show dev tailscale0 2>/dev/null)" ] || [ -z "$(ip -4 route show table 52 2>/dev/null)" ]; }; then
+        /etc/init.d/tailscale restart >/dev/null 2>&1 || true
+        logger -t f50pro-local "restarted tailscale to restore tailscale0 addr/table-52" || true
+    fi
 fi
 exit 0

@@ -15,6 +15,36 @@ for f in \
   firmware/etc/f50pro-local/files/usr/sbin/u30pro-usb; do
   sh -n "$f"
 done
+for f in $(find firmware/etc/f50pro-local/files -type f | sort); do
+  rel="${f#firmware/etc/f50pro-local/files/}"
+  first_two="$(head -c 2 "$f" 2>/dev/null || true)"
+  case "$rel" in
+    opt/mu300/bin/*|etc/init.d/*|etc/hotplug.d/iface/*|usr/libexec/rpcd/*|usr/sbin/*|usr/libexec/f50pro-key-dispatch.sh|usr/libexec/unisoc-modem/roaming)
+      want_exec=1 ;;
+    *)
+      want_exec=0 ;;
+  esac
+  if [ "$first_two" = "#!" ]; then
+    if [ "$want_exec" != 1 ]; then
+      echo "ERROR: shebang script $rel missing from apply.sh 755 arm" >&2
+      exit 1
+    fi
+    if [ ! -x "$f" ]; then
+      echo "ERROR: shebang script $rel is not executable in repo" >&2
+      exit 1
+    fi
+  else
+    if [ -x "$f" ]; then
+      echo "ERROR: non-script file $rel should not be executable in repo" >&2
+      exit 1
+    fi
+  fi
+done
+KEEP_FILE="firmware/etc/f50pro-local/files/lib/upgrade/keep.d/f50pro-local"
+test -f "$KEEP_FILE" || { echo "ERROR: missing $KEEP_FILE" >&2; exit 1; }
+grep -q 'lib/upgrade/keep.d/f50pro-local' firmware/etc/f50pro-local/apply.sh || { echo "ERROR: apply.sh missing keep.d/f50pro-local" >&2; exit 1; }
+grep -qx '/etc/f50pro-local' "$KEEP_FILE" || { echo "ERROR: keep.d missing /etc/f50pro-local" >&2; exit 1; }
+grep -qx '/etc/f50app' "$KEEP_FILE" || { echo "ERROR: keep.d missing /etc/f50app" >&2; exit 1; }
 echo "Shell syntax OK"
 
 echo "=== 2. JS syntax checks ==="
@@ -116,7 +146,7 @@ PY
 echo "=== 6. OpenClash DNS/IPv6 bypass tests (15 cases) ==="
 sh firmware/tests/test-dns.sh
 
-echo "=== 7. wifi_first IPv6 split-brain guard tests (5 cases) ==="
+echo "=== 7. wifi_first IPv6 split-brain guard tests (10 cases) ==="
 sh firmware/tests/test-wififirst-ipv6.sh
 
 echo "=== 8. Security, logd & trusted-MAC whitelist tests (7 cases) ==="

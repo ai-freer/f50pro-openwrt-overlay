@@ -1,0 +1,5 @@
+# Preserve local override bundle, companion profiles, and key guard across OpenWrt RootFS upgrades.
+/etc/f50pro-local
+/etc/f50app
+/etc/f50pro-key-action-a1
+/etc/rc.local
