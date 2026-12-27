@@ -10,36 +10,79 @@ import * as fs from 'fs';
 import * as uci from 'uci';
 import * as uloop from 'uloop';
 
+const ROOT = getenv('F50PRO_CG_ROOT') || '';
 const BUSY_PATHS = [
-	'/run/mu300/sim-switching',
-	'/run/mu300/f50pro-switch-incomplete',
-	'/run/mu300/f50pro-route-pending-0',
-	'/run/mu300/f50pro-route-pending-1',
-	'/run/f50pro-card-profile.stopped',
-	'/etc/unisoc-modem/cards/switch-journal.json',
-	'/run/mu300/sim-active-unknown',
-	'/run/unisoc-data-sim-switch',
-	'/run/unisoc-modem-early-hook-pending',
-	'/run/mu300-radio-freeze',
-	'/run/mu300-mobile-data-manual-down',
-	'/run/unisoc-modem-lock-apply'
+	ROOT + '/run/mu300/sim-switching',
+	ROOT + '/run/mu300/f50pro-switch-incomplete',
+	ROOT + '/run/mu300/f50pro-route-pending-0',
+	ROOT + '/run/mu300/f50pro-route-pending-1',
+	ROOT + '/run/f50pro-card-profile.stopped',
+	ROOT + '/etc/unisoc-modem/cards/switch-journal.json',
+	ROOT + '/run/mu300/sim-active-unknown',
+	ROOT + '/run/unisoc-data-sim-switch',
+	ROOT + '/run/unisoc-modem-early-hook-pending',
+	ROOT + '/run/mu300-radio-freeze',
+	ROOT + '/run/mu300-mobile-data-manual-down',
+	ROOT + '/run/unisoc-modem-lock-apply'
 ];
-const LAST_UNLOCK_FILE = '/tmp/unisoc-modem/last-auto-unlock.json';
+const LAST_UNLOCK_FILE = ROOT + '/tmp/unisoc-modem/last-auto-unlock.json';
+const LAST_PDP_FILE = getenv('F50PRO_CG_LAST_PDP_FILE') || (ROOT + '/tmp/unisoc-modem/last-pdp-recovery.json');
+const REG_DIR = getenv('F50PRO_CG_REG_DIR') || (ROOT + '/run/mu300-registration');
+const DIAL_DIR = getenv('F50PRO_CG_DIAL_DIR') || (ROOT + '/run');
+const MODE_FILE = getenv('F50PRO_CG_MODE_FILE') || (ROOT + '/etc/f50pro-data-mode');
+const AT_BIN = getenv('F50PRO_CG_AT_BIN') || '/opt/mu300/bin/mu300-at';
+const IFDOWN_BIN = getenv('F50PRO_CG_IFDOWN_BIN') || 'ifdown';
+const IFUP_BIN = getenv('F50PRO_CG_IFUP_BIN') || 'ifup';
+const WAN_STATUS_CMD = getenv('F50PRO_CG_WAN_STATUS_CMD') || 'ubus -t 2 call network.interface.wan status 2>/dev/null';
+const QUOTA_TOOL = getenv('F50PRO_CG_QUOTA_TOOL') || '/usr/libexec/unisoc-modem/quota';
+const ROAMING_TOOL = getenv('F50PRO_CG_ROAMING_TOOL') || '/usr/libexec/unisoc-modem/roaming';
+const SLEEP_SCALE = (getenv('F50PRO_CG_FAST_SLEEP') == '1') ? 0 : 1;
 const POLL_MS = 10000;
 const UNREG_THRESHOLD_SEC = 60;
+const LEGACY_RAT_THRESHOLD_SEC = 20;
+const PDP_FAIL_THRESHOLD_SEC = 30;
 const COOLDOWN_SEC = 90;
+const PDP_STATE_FILE = getenv('F50PRO_CG_PDP_STATE_FILE') || (ROOT + '/run/f50pro-cell-guard-pdp.json');
 
 const cfg = uci.cursor();
 let last_slot = null;
 let unreg_since = null;
 let lock_key = null;
 let cooldown_until = null;
+let pdp_stall_slot = null;
+let pdp_stall_since = null;
+let pdp_cooldown_until = null;
 
 function mono_sec() {
+	let forced = getenv('F50PRO_CG_NOW');
+	if (forced != null && match(forced, /^[0-9]+$/)) return int(forced);
 	let raw = fs.readfile('/proc/uptime');
 	if (!raw) return time();
 	let m = match(raw, /^([0-9]+)/);
 	return m ? int(m[1]) : time();
+}
+
+function nap(sec) {
+	if (SLEEP_SCALE > 0 && sec > 0) system('sleep ' + sec);
+}
+
+function load_pdp_state() {
+	let s = read_json(PDP_STATE_FILE);
+	if (type(s) != 'object') return;
+	if (s.slot === '0' || s.slot === '1') pdp_stall_slot = s.slot;
+	if (type(s.since) == 'int') pdp_stall_since = s.since;
+	if (type(s.cooldown_until) == 'int') pdp_cooldown_until = s.cooldown_until;
+}
+
+function save_pdp_state() {
+	if (!getenv('F50PRO_CG_PDP_STATE_FILE') && !ROOT) return;
+	let d = match(PDP_STATE_FILE, /^(.*)\/[^\/]+$/);
+	if (d && !fs.stat(d[1])) fs.mkdir(d[1], 448);
+	fs.writefile(PDP_STATE_FILE, sprintf('%J\n', {
+		slot: pdp_stall_slot,
+		since: pdp_stall_since,
+		cooldown_until: pdp_cooldown_until
+	}));
 }
 
 function read_json(path) {
@@ -64,7 +107,7 @@ function active_data_slot() {
 	cfg.unload('unisoc_modem');
 	let v = cfg.get('unisoc_modem', 'main', 'data_sim');
 	if (v !== '1' && v !== '0') return null;
-	let actual = trim(fs.readfile('/run/mu300-data-sim-actual') ?? '');
+	let actual = trim(fs.readfile(ROOT + '/run/mu300-data-sim-actual') ?? '');
 	return actual == v ? v : null;
 }
 
@@ -72,7 +115,7 @@ function is_busy(slot) {
 	for (let p in BUSY_PATHS) {
 		if (fs.stat(p)) return 'busy:' + p;
 	}
-	let rf = fs.readfile('/etc/mu300/sim-radio');
+	let rf = fs.readfile(ROOT + '/etc/mu300/sim-radio');
 	if (rf != null) {
 		let flags = trim(rf);
 		let idx = int(slot) * 2;
@@ -80,9 +123,9 @@ function is_busy(slot) {
 		if (substr(flags, idx, 1) == '0')
 			return 'radio_disabled';
 	}
-	let sim = read_json('/run/mu300-registration/sim' + slot + '.json');
+	let sim = read_json(REG_DIR + '/sim' + slot + '.json');
 	if (!sim || sim.state != 'ready' || sim.slot !== int(slot) ||
-	    !fs.stat('/run/mu300-registration/sim-power' + slot))
+	    !fs.stat(REG_DIR + '/sim-power' + slot))
 		return 'sim_not_ready';
 	return null;
 }
@@ -147,8 +190,8 @@ function registration(eps, nr) {
 }
 
 function is_registered(slot) {
-	let eps = read_json('/run/mu300-registration/slot' + slot + '.json');
-	let nr = read_json('/run/mu300-registration/slot' + slot + '-nr.json');
+	let eps = read_json(REG_DIR + '/slot' + slot + '.json');
+	let nr = read_json(REG_DIR + '/slot' + slot + '-nr.json');
 	if ((eps?.slot != null && eps.slot !== int(slot)) ||
 	    (nr?.slot != null && nr.slot !== int(slot))) return null;
 	return registration(eps, nr);
@@ -255,21 +298,144 @@ function status_snapshot() {
 	};
 }
 
+function read_wan_status() {
+	let p = fs.popen(WAN_STATUS_CMD, 'r');
+	if (!p) return null;
+	let out = p.read('all') ?? '';
+	if (p.close() !== 0) return null;
+	try { return json(out); } catch (e) { return null; }
+}
+
+function run_at(cmd, timeout) {
+	let q = "'" + replace(cmd, /'/g, "'\\''") + "'";
+	let aq = "'" + replace(AT_BIN, /'/g, "'\\''") + "'";
+	let p = fs.popen(sprintf('%s -t %d %s 2>/dev/null', aq, timeout, q), 'r');
+	if (!p) return '';
+	let out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function check_pdp_or_legacy_rat_stall(slot, now) {
+	if (slot == null || is_busy(slot) != null) {
+		pdp_stall_since = null;
+		pdp_stall_slot = null;
+		save_pdp_state();
+		return;
+	}
+	if (pdp_cooldown_until != null && now < pdp_cooldown_until) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	let saved_mode = trim(fs.readfile(MODE_FILE) || '');
+	if (saved_mode == 'wifi_only') {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	cfg.unload('network');
+	if (cfg.get('network', 'wan', 'disabled') == '1' || cfg.get('network', 'wan', 'auto') == '0') {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	let eps = read_json(REG_DIR + '/slot' + slot + '.json');
+	let nr = read_json(REG_DIR + '/slot' + slot + '-nr.json');
+	let dial = read_json(DIAL_DIR + '/unisoc-apn-dial-' + slot + '.json');
+	let nr_ok = type(nr?.stat) == 'int' && index([1,5,6,7,9,10], nr.stat) >= 0;
+	let eps_ok = type(eps?.stat) == 'int' && index([1,5,6,7,9,10], eps.stat) >= 0;
+	let legacy_rat = !nr_ok && eps_ok && type(eps?.rat) == 'int' && eps.rat >= 0 && eps.rat <= 6;
+	let dial_failed = (type(dial) == 'object' && dial.phase == 'failed');
+	if (!legacy_rat && !dial_failed) {
+		pdp_stall_since = null;
+		pdp_stall_slot = null;
+		save_pdp_state();
+		return;
+	}
+	let wan = read_wan_status();
+	if (wan && wan.up === true) {
+		pdp_stall_since = null;
+		pdp_stall_slot = null;
+		save_pdp_state();
+		return;
+	}
+	if (pdp_stall_slot !== slot || pdp_stall_since == null) {
+		pdp_stall_slot = slot;
+		pdp_stall_since = now;
+		save_pdp_state();
+		return;
+	}
+	let elapsed = now - pdp_stall_since;
+	let limit = legacy_rat ? LEGACY_RAT_THRESHOLD_SEC : PDP_FAIL_THRESHOLD_SEC;
+	if (elapsed < limit) {
+		save_pdp_state();
+		return;
+	}
+	if (fs.access(QUOTA_TOOL, 'x') && system([QUOTA_TOOL, 'check', slot]) == 9) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	if (fs.access(ROAMING_TOOL, 'x') && system([ROAMING_TOOL, 'check', slot]) != 0) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	if (is_busy(slot) != null) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	let reason = legacy_rat ? ('legacy_rat_' + eps.rat) : 'pdp_attach_failed';
+	log_sys(sprintf('Slot %s stuck (%s, rat=%s) for %ds with wan down; halting retry loop and restarting RF stack (SFUN 5->4)',
+		slot, legacy_rat ? 'legacy_2g_3g' : 'pdp_failed', '' + (eps?.rat ?? '?'), elapsed));
+	system([IFDOWN_BIN, 'wan']);
+	nap(1);
+	run_at(sprintf('AT+SPACTCARD=%s;+SFUN=5', slot), 10);
+	nap(1);
+	run_at(sprintf('AT+SPACTCARD=%s;+SFUN=4', slot), 30);
+	nap(3);
+	let cfun = run_at(sprintf('AT+SPACTCARD=%s;+CFUN?', slot), 4);
+	if (index(cfun, '+CFUN: 1') < 0) {
+		run_at(sprintf('AT+SPACTCARD=%s;+SFUN=2', slot), 8);
+		nap(1);
+		run_at(sprintf('AT+SPACTCARD=%s;+SFUN=4', slot), 30);
+	}
+	system([IFUP_BIN, 'wan']);
+	let rec_dir = match(LAST_PDP_FILE, /^(.*)\/[^\/]+$/);
+	if (rec_dir && !fs.stat(rec_dir[1])) fs.mkdir(rec_dir[1], 493);
+	fs.writefile(LAST_PDP_FILE, sprintf('%J\n', {
+		at: time(),
+		slot: int(slot),
+		reason: reason,
+		elapsed_sec: elapsed
+	}));
+	pdp_stall_since = null;
+	pdp_cooldown_until = mono_sec() + COOLDOWN_SEC;
+	save_pdp_state();
+	log_sys(sprintf('PDP/RAT recovery finished for slot %s (%s)', slot, reason));
+}
+
+let run_once = false;
 for (let a in ARGV) {
 	if (a == '--status') {
 		printf('%J\n', status_snapshot());
 		exit(0);
+	} else if (a == '--once') {
+		run_once = true;
 	}
 }
 
 function tick() {
 	let now = mono_sec();
 	let slot = active_data_slot();
-	if (slot == null) { unreg_since = null; return; }
+	if (slot == null) { unreg_since = null; pdp_stall_since = null; save_pdp_state(); return; }
 	if (last_slot != slot) {
 		last_slot = slot;
 		unreg_since = null;
 	}
+	check_pdp_or_legacy_rat_stall(slot, now);
 	if (cooldown_until != null && now < cooldown_until) {
 		unreg_since = null;
 		return;
@@ -308,6 +474,12 @@ function tick() {
 	run_unlock(slot, lk.cells, lk.other_has_nr, elapsed);
 	unreg_since = null;
 	cooldown_until = now + COOLDOWN_SEC;
+}
+
+if (run_once) {
+	load_pdp_state();
+	tick();
+	exit(0);
 }
 
 uloop.init();

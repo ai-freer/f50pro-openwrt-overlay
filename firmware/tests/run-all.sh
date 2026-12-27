@@ -146,8 +146,11 @@ PY
 echo "=== 6. OpenClash DNS/IPv6 bypass tests (15 cases) ==="
 sh firmware/tests/test-dns.sh
 
-echo "=== 7. wifi_first IPv6 split-brain guard tests (10 cases) ==="
+echo "=== 7. wifi_first IPv6 split-brain guard tests (11 cases) ==="
 sh firmware/tests/test-wififirst-ipv6.sh
+
+echo "=== 7b. cell-guard 3G legacy-RAT & PDP-reject self-heal tests ==="
+sh firmware/tests/test-cell-guard.sh
 
 echo "=== 8. Security, logd & trusted-MAC whitelist tests (7 cases) ==="
 sh firmware/tests/test-security-hardening.sh

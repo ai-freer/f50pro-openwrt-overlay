@@ -523,4 +523,23 @@ sh "$WRAP_WAKE"
 grep -q '^ifup wan$' "$STATE/actions.log" || fail "case10b: autostart=false in wifi_first must wake stranded wan"
 echo "PASS case 10: standby-guard yields when autostart=true and wakes stranded wan when autostart=false"
 
-echo "ALL WIFI_FIRST IPV6 TESTS PASSED (10/10)"
+# Case 11: power-cut stale $MODE_FILE (wifi_only) vs dual-uplink UCI -> reconcile removes stale mode file
+reset_dual_wake_env
+echo "wifi_only" > "$F50PRO_MODE_FILE"
+cat > "$STATE/uci.kv" <<'EOF'
+network.wan.disabled=0
+network.wan.auto=1
+network.wwan.defaultroute=1
+network.wan.metric=10
+network.wwan.metric=40
+f50pro_keys.main.led_feedback=0
+EOF
+WRAP_RECON="$TMP/run-reconcile-mode.sh"
+sed '$d' "$DISPATCH" | sed '/^cmd=/,$d' > "$WRAP_RECON"
+printf '\nreconcile_persisted_mode_with_uci\nget_current_data_mode\n' >> "$WRAP_RECON"
+RECON_MODE="$(sh "$WRAP_RECON" | tail -n 1)"
+[ ! -f "$F50PRO_MODE_FILE" ] || fail "case11: stale MODE_FILE must be removed when UCI is dual-uplink"
+[ "$RECON_MODE" = "cell_first" ] || fail "case11: expected cell_first after reconcile, got $RECON_MODE"
+echo "PASS case 11: reconcile_persisted_mode_with_uci clears stale wifi_only mode file after power cut"
+
+echo "ALL WIFI_FIRST IPV6 TESTS PASSED (11/11)"

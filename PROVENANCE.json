@@ -142,7 +142,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "81f18d0c110d65b2f0bdb18a2f1bc014127e1dede0757c5eab97359b38b8b987"
+      "sha256": "3b04e88773696c3bac1fd66535a9fc69053f02f0c86ac49626981fcc9ef614e5"
     },
     "firmware/etc/f50pro-local/files/etc/hotplug.d/iface/97-f50pro-data-mode": {
       "scope": "modified image source",
@@ -192,7 +192,8 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "4b788e4eb06f82ce393dd352244344611a9a3e55c4a30020dfab2117283d575b"
+      "sha256": "36acf9fe29216d355597c1b61136283268fa17c415c5e2d54bb1941016436fe5",
+      "changes": "弱网 2G/3G 回落与反复 PDP 拒绝自动重选（SFUN 5->4，含 wifi_only/事务锁/配额/漫游护栏与冷却），以及 --once 单次检测入口。"
     },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-homecheck": {
       "scope": "project additions",
@@ -292,12 +293,12 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "c000cb0a2c4b9a240670382b2f1467899db61fa198b6e0150a0d22d05c7252d2",
+      "sha256": "62f174ce1722444931e87346c58534e2d7e5ae54e5b74373c98c6e35de9f197c",
       "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
       "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
       "component": "keys-led",
       "component_version": "1.2.21-hardened",
-      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒与 Tailscale 数据面自愈。",
+      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒、Tailscale 数据面自愈与冷启动模式文件/事务日志对账。",
       "ordered_equal_lines": 3839,
       "addon_path": "/addons/packs/keys-led/files/usr/libexec/f50pro-key-dispatch.sh"
     },
@@ -552,7 +553,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "a876566c8dcbd7decd0628d028f05e58b771f789d1132c34627e579d408e476e"
+      "sha256": "7a032729a2882f9d55e0c8084be83b1739db20299ee1a309cb0ceb2c6e2a3c58"
     },
     "firmware/tests/test-backend.js": {
       "scope": "offline tests or synthetic data",
@@ -560,6 +561,13 @@
         "mitnc"
       ],
       "sha256": "01eb46ca0ca3ace66e898a918666ab14a8521cdb0162ffbdbce4aa5dfaa2893f"
+    },
+    "firmware/tests/test-cell-guard.sh": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "b792f036a4dc53d4a753f9e8b4de335d5ec45d20e2161eee80f270f9cfd1ffff"
     },
     "firmware/tests/test-dns.sh": {
       "scope": "offline tests or synthetic data",
@@ -608,7 +616,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "68fcd99b14254823ec1ab24d3b2c8e14c65c446b98f12a84dd89cc3eda75af5a"
+      "sha256": "841648bb4d80972311dc888ed17d9c0f138e3f6ba66dff3b74c09cecdb9431b7"
     },
     "firmware/tests/ucode-sim.js": {
       "scope": "offline tests or synthetic data",

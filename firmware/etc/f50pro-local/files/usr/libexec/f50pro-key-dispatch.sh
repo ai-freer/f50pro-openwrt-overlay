@@ -3635,8 +3635,48 @@ _reconcile_boot_mode_and_profile() {
     fi
 }
 
+reconcile_persisted_mode_with_uci() {
+    # After a sudden power cut between `uci commit network` and writing $MODE_FILE,
+    # trust committed UCI so 97-f50pro-data-mode never strips routes of the real uplink.
+    route_lock_acquire || return 0
+    local wan_dis wan_auto wwan_def uci_mode saved
+    wan_dis="$(uci -q get network.wan.disabled || echo 0)"
+    wan_auto="$(uci -q get network.wan.auto || echo 1)"
+    wwan_def="$(uci -q get network.wwan.defaultroute || echo 1)"
+    if [ "$wan_dis" = "1" ] || [ "$wan_auto" = "0" ]; then
+        uci_mode="wifi_only"
+    elif [ "$wwan_def" = "0" ]; then
+        uci_mode="cell_only"
+    else
+        uci_mode="dual"
+    fi
+    saved="$(cat "$MODE_FILE" 2>/dev/null || true)"
+    if [ "$uci_mode" = "dual" ]; then
+        if [ -f "$MODE_FILE" ]; then
+            rm -f "$MODE_FILE" 2>/dev/null || true
+            log_msg "boot-check: removed stale $MODE_FILE ($saved) disagreeing with dual-uplink UCI"
+        fi
+    elif [ "$saved" != "$uci_mode" ]; then
+        local mdir mtmp
+        mdir="$(dirname "$MODE_FILE")"
+        mtmp="${MODE_FILE}.tmp.$$"
+        mkdir -p "$mdir" 2>/dev/null || true
+        if printf '%s\n' "$uci_mode" > "$mtmp" && mv -f "$mtmp" "$MODE_FILE"; then
+            log_msg "boot-check: reconciled $MODE_FILE ($saved -> $uci_mode) from UCI"
+        else
+            rm -f "$mtmp" 2>/dev/null || true
+        fi
+    fi
+    route_lock_release
+}
+
 cmd_boot_check() {
     local init_mode wan_auto w=0 warmed=0
+    if { [ -e /etc/unisoc-modem/cards/switch-journal.json ] || [ -e "$RUN/f50pro-card-profile.stopped" ]; } &&
+       [ ! -d "$RUN/unisoc-data-sim-switch" ] && [ -x "$BIN/f50pro-card-profile" ]; then
+        "$BIN/f50pro-card-profile" reconcile >/dev/null 2>&1 9>&- || true
+    fi
+    reconcile_persisted_mode_with_uci
     init_mode="$(get_current_data_mode)"
     case "$init_mode" in
         wifi_only)

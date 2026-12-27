@@ -1,10 +1,50 @@
 #!/bin/sh
-# Idempotently re-apply local overrides after f50pro-addon sync --boot.
+# Idempotently re-apply local overrides and gate redundant addon sync on cold boot.
 set -eu
+RC_BOOT=0
+[ "${1:-}" = "--rc-boot" ] && RC_BOOT=1
 SRC=/etc/f50pro-local/files
+STAMP_FILE=/etc/f50pro-local/.addon-sync.stamp
 NEED_RPCD=0
 NEED_TRAFFIC=0
 NEED_LEDS=0
+
+compute_addon_stamp() {
+    {
+        [ -f /etc/f50pro-rootfs-id ] && cat /etc/f50pro-rootfs-id || echo no-rootfs-id
+        [ -f /mnt/mu300-disk/addons/state/enabled.list ] && cat /mnt/mu300-disk/addons/state/enabled.list || echo no-enabled-list
+        for mf in /mnt/mu300-disk/addons/packs/*/manifest.json; do
+            [ -f "$mf" ] || continue
+            sha256sum "$mf" 2>/dev/null || true
+        done
+    } | sha256sum | cut -d' ' -f1
+}
+
+CUR_STAMP="$(compute_addon_stamp)"
+if [ "$RC_BOOT" = 1 ]; then
+    if [ -x /mnt/mu300-disk/addons/bin/f50pro-addon ]; then
+        RUID="$(tr -d ' \r\n' < /etc/f50pro-rootfs-id 2>/dev/null || true)"
+        SAVED_STAMP="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+        NEED_SYNC=0
+        if [ ! -x /opt/mu300/bin/mobile-data ] || [ -z "$CUR_STAMP" ] || [ "$CUR_STAMP" != "$SAVED_STAMP" ]; then
+            NEED_SYNC=1
+        elif [ -n "$RUID" ] && [ -d "/mnt/mu300-disk/addons/state/rootfs/$RUID/intents" ]; then
+            for intf in "/mnt/mu300-disk/addons/state/rootfs/$RUID/intents"/*; do
+                [ -f "$intf" ] && NEED_SYNC=1 && break
+            done
+        fi
+        if [ "$NEED_SYNC" = 1 ]; then
+            /mnt/mu300-disk/addons/bin/f50pro-addon sync --boot >/tmp/f50pro-addon-boot.log 2>&1 || true
+        else
+            printf 'f50pro-local: skipping redundant f50pro-addon sync --boot (stamp matched)\n' >/tmp/f50pro-addon-boot.log
+        fi
+    fi
+    if [ -x /etc/f50pro-key-action-a1 ]; then
+        if [ ! -f /opt/mu300/bin/f50pro-key-action ] || ! cmp -s /etc/f50pro-key-action-a1 /opt/mu300/bin/f50pro-key-action; then
+            cp -pf /etc/f50pro-key-action-a1 /opt/mu300/bin/f50pro-key-action
+        fi
+    fi
+fi
 
 for rel in \
     usr/share/ucode/mu300/dash.uc \
@@ -89,20 +129,50 @@ fi
 if [ -x /opt/mu300/bin/f50pro-security-sync ]; then
     /opt/mu300/bin/f50pro-security-sync --all >/dev/null 2>&1 || true
 fi
-if [ -f /etc/rc.local ] && ! grep -q '/etc/f50pro-local/apply.sh' /etc/rc.local 2>/dev/null; then
-    awk '
-        /^exit 0[[:space:]]*$/ && !inserted {
-            print ""
-            print "# F50 Pro Local Overrides (self-healing replay after addon sync)"
-            print "if [ -x /etc/f50pro-local/apply.sh ]; then"
-            print "    /etc/f50pro-local/apply.sh >/tmp/f50pro-local-boot.log 2>&1 || true"
-            print "fi"
-            print ""
-            inserted=1
-        }
-        { print }
-    ' /etc/rc.local > /etc/rc.local.tmp.$$ && chmod 755 /etc/rc.local.tmp.$$ && mv -f /etc/rc.local.tmp.$$ /etc/rc.local
-    logger -t f50pro-local "restored /etc/f50pro-local/apply.sh hook in /etc/rc.local" || true
+if [ -f /etc/rc.local ]; then
+    if ! grep -q '/etc/f50pro-local/apply.sh --rc-boot' /etc/rc.local 2>/dev/null || ! sh -n /etc/rc.local 2>/dev/null; then
+        awk '
+            /^if \[ -x \/mnt\/mu300-disk\/addons\/bin\/f50pro-addon \]; then[[:space:]]*$/ { skip_block=1; next }
+            /^if \[ -x \/etc\/f50pro-local\/apply\.sh \]; then[[:space:]]*$/ { skip_block=1; next }
+            skip_block && /^[[:space:]]*fi[[:space:]]*$/ { skip_block=0; next }
+            skip_block && (/^[[:space:]]*$/ || /^#/) { skip_block=0 }
+            skip_block { next }
+            /^# F50 Pro (Hot-Plug Addon Auto-Resync|Step-1 Local Overrides|Boot Sync)/ { next }
+            /^exit 0[[:space:]]*$/ && !inserted {
+                print ""
+                print "# F50 Pro Boot Sync (fast-path skips redundant addon redeploy when stamp matches)"
+                print "if [ -x /etc/f50pro-local/apply.sh ]; then"
+                print "    /etc/f50pro-local/apply.sh --rc-boot >/tmp/f50pro-local-boot.log 2>&1 || true"
+                print "elif [ -x /mnt/mu300-disk/addons/bin/f50pro-addon ]; then"
+                print "    /mnt/mu300-disk/addons/bin/f50pro-addon sync --boot >/tmp/f50pro-addon-boot.log 2>&1 || true"
+                print "fi"
+                print ""
+                inserted=1
+            }
+            { print }
+        ' /etc/rc.local > /etc/rc.local.tmp.$$
+        if sh -n /etc/rc.local.tmp.$$ 2>/dev/null; then
+            chmod 755 /etc/rc.local.tmp.$$ && mv -f /etc/rc.local.tmp.$$ /etc/rc.local
+            logger -t f50pro-local "updated /etc/rc.local to use apply.sh --rc-boot fast path" || true
+        else
+            rm -f /etc/rc.local.tmp.$$
+            logger -t f50pro-local "WARN: refused to install invalid /etc/rc.local rewrite" || true
+        fi
+    fi
+fi
+
+if [ -f /mnt/mu300-disk/addons/state/enabled.list ] && [ -n "$CUR_STAMP" ]; then
+    printf '%s\n' "$CUR_STAMP" > "${STAMP_FILE}.tmp.$$" && mv -f "${STAMP_FILE}.tmp.$$" "$STAMP_FILE"
+fi
+
+if { [ -e /etc/unisoc-modem/cards/switch-journal.json ] || [ -e /run/f50pro-card-profile.stopped ]; } &&
+   [ ! -d /run/unisoc-data-sim-switch ] && [ -x /opt/mu300/bin/f50pro-card-profile ]; then
+    /opt/mu300/bin/f50pro-card-profile reconcile >/dev/null 2>&1 || true
+    logger -t f50pro-local "reconciled pending card-profile transaction on apply" || true
+fi
+
+if [ "$(cat /etc/mu300/default-boot 2>/dev/null)" = "linux" ] && [ -x /opt/mu300/bin/mu300-next-boot ]; then
+    /opt/mu300/bin/mu300-next-boot --rearm >/dev/null 2>&1 || true
 fi
 
 if [ -x /usr/libexec/f50pro-key-dispatch.sh ]; then
