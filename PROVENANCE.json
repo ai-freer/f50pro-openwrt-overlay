@@ -57,13 +57,6 @@
       ],
       "sha256": "2f2520e9a3d184bc8d6b0f898a2c7481c5577839d99318a28e0f6ea877070560"
     },
-    "AGENTS.md": {
-      "scope": "project additions",
-      "sources": [
-        "mitnc"
-      ],
-      "sha256": "7fd1c9f33d3f7ccdb772de5358bdab4bf161bd9b534edaa312c7a26d6a3c4c82"
-    },
     "LICENSE": {
       "scope": "license or required notice, no relicensing of legal text",
       "sources": [
@@ -110,7 +103,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "692ae7d1f036256debd1dd05506c37a19f2be9af7543d6594f26e9ac340d41cb"
+      "sha256": "366ce31f1ba2372fa3d29373cb52b3b62338fd783e2679502ba7922a28db3d2d"
     },
     "THIRD_PARTY_NOTICES.md": {
       "scope": "local explanations and verbatim upstream notice",
@@ -118,7 +111,7 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "09f451262a0f5ed70a58b37072ae2c5004ecda3c99582b2db6e3343999f2015b"
+      "sha256": "321e7bf39df5219d0c811cb6db22dcbdc50ab2f1ba3d21eed2fc96b5a351b76a"
     },
     "artwork/signal.svg": {
       "scope": "project additions",
@@ -126,6 +119,43 @@
         "mitnc"
       ],
       "sha256": "3628840c70e5578488a1a160c881a9c50b601acf6407ee73f60a92c6586c6dc2"
+    },
+    "docs/engineering-notes.md": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "7596198ef8d1b103861d6513b2b21810a1d43ff3d8ea6c52c4090fcf593d1e04"
+    },
+    "docs/images/simple-ui-dark-mobile.png": {
+      "scope": "sanitized preview render of simple.js (includes upstream theme toggle icons)",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "78c6ec60c9961096ba707d3802386f7bc55d2a04a6d473c01cd5c2d49da0aa03"
+    },
+    "docs/images/simple-ui-light.png": {
+      "scope": "sanitized preview render of simple.js (includes upstream theme toggle icons)",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "f3a4242ce0c584df091c38e819e7d739bb2f6bd2ad421bf21e4552991a6df966"
+    },
+    "docs/led-and-keys.md": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "c30a738ef5c97ff3fbf083d58b425662cbe5610300f4aed96ac545ec9cfe0987"
+    },
+    "docs/simple-ui.md": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "dd6e7eef5bf7e05e1152534cc9cdb19d9ae4e50b95d5bc8e75600c786520ef18"
     },
     "firmware/etc/f50pro-local/apply-companion.sh": {
       "scope": "project additions with upstream UI fragments",

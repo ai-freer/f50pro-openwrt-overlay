@@ -45,6 +45,6 @@ Required Notice: Copyright (c) 2026 tanjiu90 (https://github.com/tanjiu90/f50pro
 
 ## 其他文件与运行边界
 
-卡档和套餐管理、权限同步、健康检查、伴侣接口、菜单、测试及 UI 的本地新增部分按 MITNC-1.0 提供。测试使用合成数据，部分测试在运行时加载覆盖层源码，对被测代码仍按原条款处理。PWA 图标由 [本项目 SVG](artwork/signal.svg) 渲染，无外部字体、图像或图标包。生成命令见 README。
+卡档和套餐管理、权限同步、健康检查、伴侣接口、菜单、测试及 UI 的本地新增部分按 MITNC-1.0 提供。测试使用合成数据，部分测试在运行时加载覆盖层源码，对被测代码仍按原条款处理。PWA 图标由 [本项目 SVG](artwork/signal.svg) 渲染，无外部字体、图像或图标包。生成命令见 README。`docs/images/simple-ui-light.png` 与 `docs/images/simple-ui-dark-mobile.png` 为使用合成模拟数据渲染的 `simple.js` 界面预览，因包含该文件内三个来自 theme-f50v3 的主题切换 SVG，同样随附上游声明。
 
 OpenWrt、LuCI、ubus、rpcd、ucode、nftables、Tailscale、OpenClash、Mihomo、FFmpeg、SSH、Python 和其他系统工具是接口或运行环境。当前包不分发这些项目本身的二进制、完整源码包、付费服务、固件镜像、驱动、字体或密钥。仅因调用接口不把本项目的许可附加到这些项目上。ZTE、F50 Pro 等名称用于识别兼容设备，不表示官方认可。
