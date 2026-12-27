@@ -1,0 +1,363 @@
+#!/bin/sh
+# Non-blocking lifecycle manager for active proxy node bypass:
+# - `--once`: runs one pass syncing static + DDNS-resolved public IPv4s into @wan_ac_black_ips
+# - default (started by OpenClash custom overwrite):
+#   * single-instance flock on /run/f50pro-oc-bypass.lock
+#   * Pass 1 immediately (after clash_meta + @wan_ac_black_ips exist)
+#   * If >12h since last Bridge check: pulls the configured profile via curl -K - stdin,
+#     validates with clash_meta -t, updates UCI wan_ac_black_ips & restarts OpenClash ONLY
+#     if SHA256 actually changed.
+#   * Pass 2 at ~22s (catches freshly downloaded provider domains)
+#   * Loops every 30s checking pidof clash_meta; refreshes DDNS IPs every 6h; exits
+#     cleanly within <=30s when OpenClash stops (zero background overhead when OFF).
+set -eu
+exec 1000>&- 2>/dev/null || true
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin"
+
+LOCK_FILE="/run/f50pro-oc-bypass.lock"
+BRIDGE_STAMP="/etc/openclash/.f50_bridge_check_ts"
+BRIDGE_INTERVAL_SEC=43200  # 12h
+REFRESH_INTERVAL_SEC=21600 # 6h
+PASS2_DELAY_SEC=22
+
+# Restrict updates to the active local profile and an explicitly selected UCI subscription.
+active_profile() {
+    local file name
+    file=$(uci -q get openclash.config.config_path) || return 1
+    name=${file##*/}
+    case "$name" in ""|.*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    case "$name" in *.yaml|*.yml) ;; *) return 1 ;; esac
+    [ "$file" = "/etc/openclash/config/$name" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    printf '%s\n' "$file"
+}
+
+sync_bypass_once() (
+    local profile
+    profile=$(active_profile) || return 1
+    local ok=0 i TMPDIR_SYNC batch idx dom COUNT
+    for i in $(seq 1 30); do
+        if pidof clash_meta >/dev/null 2>&1 && nft list set inet fw4 wan_ac_black_ips >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    [ "$ok" = "1" ] || return 1
+
+    umask 077
+    TMPDIR_SYNC=$(mktemp -d /tmp/f50-oc-bypass.XXXXXX) || return 1
+    trap 'rm -rf "$TMPDIR_SYNC"' 0
+
+    ruby -ryaml -E UTF-8 -e '
+      files = [ARGV[2]] + Dir.glob("/etc/openclash/proxy_provider/*.yaml")
+      v4s = {}
+      doms = {}
+      priv = ->(ip) {
+        o = ip.split(".").map(&:to_i)
+        return true if o.length != 4 || o.any? { |n| n > 255 } || o.join(".") != ip
+        return true if o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224
+        return true if o[0] == 100 && o[1] >= 64 && o[1] <= 127
+        return true if o[0] == 169 && o[1] == 254
+        return true if o[0] == 172 && o[1] >= 16 && o[1] <= 31
+        return true if o[0] == 192 && o[1] == 168
+        return true if o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        false
+      }
+      files.each do |f|
+        d = YAML.load_file(f)
+        raise "invalid config" unless d.is_a?(Hash)
+        next if f == files.first && !d.key?("proxies") && d["proxy-providers"].is_a?(Hash)
+        raise "invalid proxies" unless d["proxies"].is_a?(Array)
+        d["proxies"].each do |px|
+          next unless px.is_a?(Hash)
+          s = px["server"].to_s.strip.downcase
+          next if s.empty?
+          if s =~ /\A[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z/
+            v4s[s] = true unless priv.call(s)
+          elsif s.include?(".") && s !~ /\A[0-9.]+\z/ && s =~ /\A[a-z0-9_][a-z0-9_.-]*\z/
+            doms[s] = true
+          end
+        end
+      end
+      File.write(ARGV[0], v4s.keys.sort.join("\n") + "\n")
+      File.write(ARGV[1], doms.keys.sort.join("\n") + "\n")
+    ' "$TMPDIR_SYNC/v4.txt" "$TMPDIR_SYNC/dom.txt" "$profile" 2>/dev/null || return 1
+
+    cp "$TMPDIR_SYNC/v4.txt" "$TMPDIR_SYNC/all_v4.txt" || return 1
+
+    batch=0
+    idx=0
+    while IFS= read -r dom; do
+        [ -n "$dom" ] || continue
+        idx=$((idx + 1))
+        (
+            # Query the address family this nft set actually stores. A clean
+            # negative A answer requires positive AAAA confirmation before skip.
+            a="$TMPDIR_SYNC/a.$idx"
+            timeout 4 nslookup -type=A "$dom" 223.5.5.5 > "$a" 2>/dev/null || exit 1
+            awk '
+                /NXDOMAIN|SERVFAIL|REFUSED|FORMERR|[Tt]imed out|[Ss]erver failure|[Nn]o servers/ { bad=1 }
+                /^Non-authoritative answer:|^Authoritative answers can be found/ { reply=1 }
+                /^Name:/ { in_ans=1; next }
+                in_ans && /^Address/ { saw=1 }
+                in_ans && /^Address/ {
+                    ip=$NF
+                    if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
+                    split(ip,o,".")
+                    for (n=1;n<=4;n++) if (o[n]>255 || o[n] ~ /^0[0-9]/) next
+                    if (o[1]==0 || o[1]==10 || o[1]==127 || o[1]>=224) next
+                    if (o[1]==100 && o[2]>=64 && o[2]<=127) next
+                    if (o[1]==169 && o[2]==254) next
+                    if (o[1]==172 && o[2]>=16 && o[2]<=31) next
+                    if (o[1]==192 && o[2]==168) next
+                    if (o[1]==198 && (o[2]==18 || o[2]==19)) next
+                    ok=1; print ip
+                }
+                END {
+                    if (bad || (saw && !ok)) exit 1
+                    if (!ok && (!reply || in_ans)) exit 1
+                }
+            ' "$a" > "$TMPDIR_SYNC/answer.$idx" || exit 1
+            if [ -s "$TMPDIR_SYNC/answer.$idx" ]; then
+                mv "$TMPDIR_SYNC/answer.$idx" "$TMPDIR_SYNC/r.$idx" || exit 1
+            else
+                v6="$TMPDIR_SYNC/aaaa.$idx"
+                timeout 4 nslookup -type=AAAA "$dom" 223.5.5.5 > "$v6" 2>/dev/null || exit 1
+                awk '
+                    /NXDOMAIN|SERVFAIL|REFUSED|FORMERR|[Tt]imed out|[Ss]erver failure|[Nn]o servers/ { bad=1 }
+                    /^Name:/ { in_ans=1; next }
+                    in_ans && /^Address/ {
+                        x=tolower($NF)
+                        if (x !~ /^[23][0-9a-f][0-9a-f][0-9a-f]:/ || x ~ /[^0-9a-f:]|:::|::.*::|[^:]:$/) next
+                        n=split(x,g,":"); count=0; invalid=0
+                        for (j=1;j<=n;j++) {
+                            if (!length(g[j])) continue
+                            if (length(g[j])>4) invalid=1
+                            count++
+                        }
+                        if (!invalid && (index(x,"::") ? count<8 : count==8)) valid=1
+                    }
+                    END { if (bad || !valid) exit 1 }
+                ' "$v6" || exit 1
+                : > "$TMPDIR_SYNC/v6only.$idx" || exit 1
+            fi
+        ) &
+        batch=$((batch + 1))
+        if [ "$batch" -ge 10 ]; then
+            wait
+            batch=0
+        fi
+    done < "$TMPDIR_SYNC/dom.txt"
+    wait
+
+    # A failed lookup must not silently evict peers from an otherwise valid set.
+    local only6=0
+    i=1
+    while [ "$i" -le "$idx" ]; do
+        if [ -s "$TMPDIR_SYNC/r.$i" ]; then
+            cat "$TMPDIR_SYNC/r.$i" >> "$TMPDIR_SYNC/all_v4.txt" || return 1
+        elif [ -f "$TMPDIR_SYNC/v6only.$i" ]; then
+            only6=$((only6+1))
+        else
+            return 1
+        fi
+        i=$((i + 1))
+    done
+    sort -u "$TMPDIR_SYNC/all_v4.txt" > "$TMPDIR_SYNC/uniq_v4.txt" || return 1
+    COUNT=$(awk 'NF {n++} END {print n+0}' "$TMPDIR_SYNC/uniq_v4.txt") || return 1
+    [ "$COUNT" -gt 0 ] || return 1
+    # One nft transaction. A failed add rolls back the flush as well.
+    awk '
+        NF {
+            if (!n++) {
+                print "flush set inet fw4 wan_ac_black_ips"
+                printf "add element inet fw4 wan_ac_black_ips { "
+            } else printf ", "
+            printf "%s", $1
+        }
+        END { if (!n) exit 1; print " }" }
+    ' "$TMPDIR_SYNC/uniq_v4.txt" > "$TMPDIR_SYNC/update.nft" || return 1
+    nft -f "$TMPDIR_SYNC/update.nft" 2>/dev/null || return 1
+    # One snapshot, not a separate nft process for each server. Compare addresses,
+    # not row counts, since interval sets can coalesce adjacent IPv4 addresses.
+    nft list set inet fw4 wan_ac_black_ips > "$TMPDIR_SYNC/live.nft" 2>/dev/null || return 2
+    ruby -e '
+      def ipv4(text)
+        parts = text.split(".", -1)
+        exit 1 unless parts.size == 4
+        parts.reduce(0) do |acc, part|
+          exit 1 unless part =~ /\A(?:0|[1-9][0-9]{0,2})\z/ && part.to_i <= 255
+          (acc << 8) + part.to_i
+        end
+      end
+      left = {}
+      File.foreach(ARGV[0]) do |line|
+        ip = line.strip
+        left[ipv4(ip)] = true unless ip.empty?
+      end
+      count = ARGV[2].to_i
+      exit 1 unless count > 0 && left.size == count
+      text = File.read(ARGV[1])
+      exit 1 unless text =~ /^\s*set\s+wan_ac_black_ips\s*\{/ && text =~ /^\s*type\s+ipv4_addr\b/
+      bodies = text.scan(/^\s*elements\s*=\s*\{([^{}]*)\}/)
+      exit 1 unless bodies.size == 1
+      found = 0
+      bodies[0][0].split(",", -1).each do |item|
+        row = item.strip.sub(/(?:\s+(?:timeout|expires)\s+[0-9a-z.]+|\s+counter\s+packets\s+[0-9]+\s+bytes\s+[0-9]+)*\z/, "")
+        m = /\A([0-9.]+)(?:\s*-\s*([0-9.]+)|\/([0-9]{1,2}))?\z/.match(row)
+        exit 1 unless m
+        lo = hi = ipv4(m[1])
+        if m[2]
+          hi = ipv4(m[2])
+        elsif m[3]
+          bits = m[3].to_i
+          exit 1 if bits > 32
+          span = 1 << (32 - bits)
+          exit 1 unless lo % span == 0
+          hi += span - 1
+        end
+        # Bound even a malformed /0 by the number of expected members.
+        exit 1 if hi < lo || hi - lo + 1 > left.size
+        lo.upto(hi) { |address| exit 1 unless left.delete(address); found += 1 }
+      end
+      exit 1 unless left.empty? && found == count
+    ' "$TMPDIR_SYNC/uniq_v4.txt" "$TMPDIR_SYNC/live.nft" "$COUNT" 2>/dev/null || return 2
+    logger -t f50pro-oc-bypass "Synced $COUNT proxy server IPs to @wan_ac_black_ips (domains=$idx ipv6_only=$only6)" 2>/dev/null || true
+)
+
+sync_pass() {
+    sync_bypass_once || {
+        if [ "$?" -eq 2 ]; then
+            logger -t f50pro-oc-bypass "Bypass readback failed after commit; live set unverified" 2>/dev/null || true
+            return 2
+        fi
+        logger -t f50pro-oc-bypass "Bypass sync failed; existing set retained" 2>/dev/null || true
+        return 1
+    }
+}
+
+check_bridge_update_if_due() (
+    local now last_ts age sub_url sub_ua cur_file tmp_dir old_sha new_sha static_ips ip cnt stage pending
+    now=$(date +%s)
+    last_ts=0
+    [ -r "$BRIDGE_STAMP" ] && last_ts=$(tr -cd '0-9' < "$BRIDGE_STAMP" 2>/dev/null || echo 0)
+    [ -n "$last_ts" ] || last_ts=0
+    age=$((now - last_ts))
+    [ "$age" -ge "$BRIDGE_INTERVAL_SEC" ] || return 0
+
+    local section target
+    section=$(uci -q get openclash.config.f50_subscription) || return 0
+    case "$section" in ""|*[!a-zA-Z0-9_]*) return 1 ;; esac
+    cur_file=$(active_profile) || return 1
+    target=$(uci -q get "openclash.$section.name") || return 1
+    [ "$cur_file" = "/etc/openclash/config/$target.yaml" ] || return 0
+    sub_url=$(uci -q get "openclash.$section.address" || true)
+    sub_ua=$(uci -q get "openclash.$section.sub_ua" || echo clash.meta)
+    [ -n "$sub_url" ] && [ -f "$cur_file" ] || return 0
+
+    umask 077
+    tmp_dir=$(mktemp -d /tmp/f50-oc-bridge.XXXXXX) || return 1
+    stage=
+    trap 'rm -rf "$tmp_dir"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' 0
+    # Pass URL strictly via curl -K - stdin (never in process argv or logs!)
+    if ! (
+        printf 'url = "%s"\n' "$sub_url"
+        printf 'user-agent = "%s"\n' "$sub_ua"
+    ) | curl -sfL -m 20 -o "$tmp_dir/new.yaml" -K - 2>/dev/null; then
+        return 1
+    fi
+    if [ ! -s "$tmp_dir/new.yaml" ] || [ "$(wc -c < "$tmp_dir/new.yaml")" -lt 4096 ]; then
+        return 1
+    fi
+
+    old_sha=$(sha256sum "$cur_file" | awk '{print $1}')
+    new_sha=$(sha256sum "$tmp_dir/new.yaml" | awk '{print $1}')
+    if [ "$old_sha" = "$new_sha" ]; then
+        printf '%s\n' "$now" > "$BRIDGE_STAMP" || return 1
+        logger -t f50pro-oc-bypass "Bridge check: unchanged" 2>/dev/null || true
+        return 0
+    fi
+
+    # Gate with overwrite + clash_meta -t before replacing live config
+    cp "$tmp_dir/new.yaml" "$tmp_dir/test.yaml" || return 1
+    if [ -x /etc/openclash/custom/openclash_custom_overwrite.sh ]; then
+        /etc/openclash/custom/openclash_custom_overwrite.sh "$tmp_dir/test.yaml" --no-sync >/dev/null 2>&1 || return 1
+    fi
+    if ! /etc/openclash/core/clash_meta -t -d /etc/openclash -f "$tmp_dir/test.yaml" >/dev/null 2>&1; then
+        logger -t f50pro-oc-bypass "Bridge check: validation failed, keeping current config" 2>/dev/null || true
+        return 1
+    fi
+
+    static_ips=$(ruby -ryaml -E UTF-8 -e '
+      v = YAML.load_file(ARGV[0])
+      ips = {}
+      (v["proxies"] || []).each do |px|
+        s = px["server"].to_s.strip
+        next unless s =~ /\A[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z/
+        o = s.split(".").map(&:to_i)
+        next if o.any? { |n| n > 255 } || o.join(".") != s || (o[0]==169 && o[1]==254)
+        next if o[0]==0 || o[0]==10 || o[0]==127 || (o[0]==100 && o[1]>=64 && o[1]<=127) || (o[0]==172 && o[1]>=16 && o[1]<=31) || (o[0]==192 && o[1]==168) || (o[0]==198 && (o[1]==18||o[1]==19)) || o[0]>=224
+        ips[s] = true
+      end
+      puts ips.keys.sort.join(" ")
+    ' "$tmp_dir/new.yaml" 2>/dev/null) || return 1
+    [ -n "$static_ips" ] || return 1
+    # Keep changes private until the new document and UCI delta are both ready.
+    pending=$(uci -q changes openclash) || return 1
+    [ -z "$pending" ] || return 1
+    if uci -q get openclash.config.wan_ac_black_ips >/dev/null; then
+        uci -t "$tmp_dir" -q delete openclash.config.wan_ac_black_ips || return 1
+    fi
+    cnt=0
+    for ip in $static_ips; do
+        uci -t "$tmp_dir" add_list "openclash.config.wan_ac_black_ips=$ip" || return 1
+        cnt=$((cnt + 1))
+    done
+    stage=$(mktemp -d "${cur_file%/*}/.f50-bridge.XXXXXX") || return 1
+    cp -p "$cur_file" "$stage/previous" || return 1
+    cp "$tmp_dir/new.yaml" "$stage/config" || return 1
+    mv -f "$stage/config" "$cur_file" || return 1
+    if ! uci -t "$tmp_dir" commit openclash; then
+        if ! mv -f "$stage/previous" "$cur_file"; then
+            stage=
+            logger -t f50pro-oc-bypass "Bridge rollback failed; previous file retained in staging" 2>/dev/null || true
+        fi
+        return 1
+    fi
+    logger -t f50pro-oc-bypass "Bridge updated (static_ips=$cnt); restarting OpenClash" 2>/dev/null || true
+    if [ "$(uci -q get openclash.config.enable || echo 0)" = "1" ]; then
+        /etc/init.d/openclash restart >/dev/null 2>&1 || return 1
+    fi
+    printf '%s\n' "$now" > "$BRIDGE_STAMP" || return 1
+)
+
+bridge_pass() {
+    check_bridge_update_if_due || logger -t f50pro-oc-bypass "Bridge update failed" 2>/dev/null || true
+}
+
+if [ "${1:-}" = "--once" ]; then
+    sync_pass || exit $?
+    exit 0
+fi
+
+# Single-instance lifecycle loop (exits cleanly when OpenClash stops)
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+sync_pass || :
+bridge_pass
+
+sleep "$PASS2_DELAY_SEC"
+pidof clash_meta >/dev/null 2>&1 || exit 0
+sync_pass || :
+
+last_refresh=$(date +%s)
+while sleep 30; do
+    pidof clash_meta >/dev/null 2>&1 || exit 0
+    now=$(date +%s)
+    if [ $((now - last_refresh)) -ge "$REFRESH_INTERVAL_SEC" ]; then
+        sync_pass || :
+        bridge_pass
+        last_refresh="$now"
+    fi
+done

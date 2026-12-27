@@ -1,0 +1,158 @@
+#!/usr/bin/ucode
+// One-shot scheduled plan rollover for F50 Pro shared SIM pools.
+// Safe to run from cron and apply.sh: exits immediately if no pending file exists,
+// waits until NTP clock is valid (>= 2024-01-01) and local date >= activate_on.
+'use strict';
+import * as fs from 'fs';
+import * as ubus from 'ubus';
+import * as core from '/usr/libexec/unisoc-modem/traffic-core.uc';
+
+const PENDING_FILE = getenv('F50PRO_PLAN_PENDING_FILE') || '/etc/unisoc-modem/cards/pending-builtin-plan.json';
+const META_FILE = '/etc/unisoc-modem/cards/meta.json';
+const POOLS_DIR = '/etc/unisoc-modem/cards/pools';
+
+function read_json(path) {
+    let raw = fs.readfile(path);
+    if (raw == null) return null;
+    try { return json(raw); } catch (e) { return null; }
+}
+
+function write_atomic(path, obj) {
+    let text = sprintf('%J\n', obj);
+    let tmp = path + '.rollover-new';
+    if (fs.writefile(tmp, text) != length(text)) {
+        fs.unlink(tmp);
+        return false;
+    }
+    if (!fs.chmod(tmp, 384) || !fs.rename(tmp, path)) {
+        fs.unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+if (!fs.stat(PENDING_FILE)) exit(0);
+
+let original = fs.readfile(PENDING_FILE);
+let pending = json(original || 'null');
+if (!pending || type(pending) != 'object' || type(pending.config) != 'object' ||
+    type(pending.activate_on) != 'string' || !match(pending.activate_on, /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) ||
+    type(pending.pool) != 'string' || !match(pending.pool, /^[a-zA-Z0-9_-]+$/)) {
+    die('Invalid pending plan file: ' + PENDING_FILE + '\n');
+}
+
+let now = int(getenv('F50PRO_PLAN_NOW') || time());
+// Never activate before NTP clock is synced (>= 2024-01-01 UTC).
+if (now < 1704067200) exit(0);
+
+let lt = localtime(now);
+let today = sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday);
+if (today < pending.activate_on) exit(0);
+
+let dry_run = getenv('F50PRO_PLAN_DRY_RUN') == '1';
+
+function command(cmd) {
+    let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+    if (!p) die('Unable to check SIM profile\n');
+    let out = p.read('all') || '';
+    if (p.close() != 0) die('SIM profile command failed\n');
+    return trim(out);
+}
+
+function check_target(pool) {
+    for (let marker in ['/run/unisoc-data-sim-switch', '/run/f50pro-card-profile.stopped',
+                       '/etc/unisoc-modem/cards/switch-journal.json']) {
+        if (fs.stat(marker)) die('SIM transition or recovery in progress\n');
+    }
+    let meta = read_json(META_FILE);
+    let hw = json(command('/opt/mu300/bin/mu300-physical-sim status') || '{}');
+    if (!hw.ready || hw.active_card == null || type(meta?.slot_cards) != 'object' ||
+        type(meta.pool_map) != 'object') die('SIM mapping not available\n');
+    let target = null, active = false;
+    for (let s in ['0', '1']) {
+        let card = '' + hw.logical_cards?.[int(s)];
+        if (index(s == '0' ? ['2','3'] : ['1','4'], card) < 0 ||
+            card != meta.slot_cards[s]) die('Unconfirmed card mapping\n');
+        if (card == hw.active_card) active = true;
+        if (meta.pool_map[card] == pool && (target == null || card == hw.active_card)) target = s;
+    }
+    if (!active) die('Active SIM not confirmed\n');
+    // owner also validates the complete board-specific pool map, even for an unmounted pool.
+    let owner = command('/opt/mu300/bin/f50pro-card-profile owner ' + (target ?? '0'));
+    if (index(['0','1'], owner) < 0 || (target != null && owner != target))
+        die('Shared pool owner changed\n');
+    return target;
+}
+
+function matches(config, wanted) {
+    if (type(config) != 'object') return false;
+    for (let k, v in wanted) if (config[k] !== v) return false;
+    return true;
+}
+
+function read_slot(bus, slot) {
+    let r = bus.call('unisoc.traffic', 'get', { slot: int(slot) });
+    if (!r || r.error || r.status?.storage_error || type(r.config) != 'object')
+        die('Traffic ledger unavailable\n');
+    return r.config;
+}
+
+// Same outer lock as mu300dash traffic_set. Keep it until the durable pool and
+// the original request have both been verified. Busy jobs retry on the next cron tick.
+let mutex = null;
+if (!dry_run) {
+    mutex = fs.open('/run/mu300/sim-control.lock', 'ae', 384);
+    if (!mutex || !mutex.lock('xn')) die('SIM control busy\n');
+}
+if (fs.readfile(PENDING_FILE) != original) die('Scheduled plan changed\n');
+if (index(['builtin_pool', 'card3', 'card4'], pending.pool) < 0)
+    die('Unknown traffic pool\n');
+let wanted = core.config(pending.config);
+let target_slot = check_target(pending.pool);
+let pfile = POOLS_DIR + '/' + pending.pool + '.json';
+let db = read_json(pfile);
+if (db?.version != 1 || type(db.config) != 'object' ||
+    type(db.days) != 'object' || type(db.months) != 'object')
+    die('Invalid traffic pool ledger\n');
+
+// Exercise the real owner and readable ledger preconditions without committing.
+if (dry_run) {
+    if (target_slot != null) {
+        let probe = ubus.connect(null, 5);
+        if (!probe) die('ubus unavailable\n');
+        read_slot(probe, target_slot);
+        probe.disconnect();
+    }
+    print(sprintf('DRY_RUN WOULD_ACTIVATE pool=%s today=%s activate_on=%s monthly_gb=%J reset_day=%J\n',
+        pending.pool, today, pending.activate_on, wanted.monthly_gb, wanted.reset_day));
+    exit(0);
+}
+
+if (target_slot != null) {
+    let bus = ubus.connect(null, 5);
+    if (!bus) die('ubus unavailable\n');
+    // A previous attempt may already have applied the plan before sync failed.
+    if (!matches(read_slot(bus, target_slot), wanted)) {
+        let res = bus.call('unisoc.traffic', 'set', {
+            slot: int(target_slot), payload: sprintf('%J', wanted)
+        });
+        if (!res || res.ok != 1 || !matches(read_slot(bus, target_slot), wanted))
+            die('Traffic plan not confirmed\n');
+    }
+    bus.disconnect();
+    command('/opt/mu300/bin/f50pro-card-profile sync-slot ' + target_slot);
+} else if (!matches(db.config, wanted)) {
+    db.config = wanted;
+    db.revision = (db.revision ?? 0) + 1;
+    if (!write_atomic(pfile, db)) die('Traffic pool update failed\n');
+}
+
+if (check_target(pending.pool) !== target_slot ||
+    !matches(read_json(pfile)?.config, wanted) || fs.readfile(PENDING_FILE) != original)
+    die('Scheduled plan not confirmed\n');
+if (!fs.unlink(PENDING_FILE)) die('Pending plan cleanup failed\n');
+mutex.close();
+let msg = sprintf('Activated scheduled %s plan: %JGB (reset_day=%J, slot=%s)',
+    pending.pool, pending.config.monthly_gb, pending.config.reset_day, target_slot ?? 'unmounted');
+system(['logger', '-t', 'f50pro-plan', msg]);
+print(msg + '\n');

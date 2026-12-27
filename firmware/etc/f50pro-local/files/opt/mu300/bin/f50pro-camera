@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -IB
+"""Bounded, explicit, on-device frame probes. Never persist video or decoder output."""
+import fcntl, ipaddress, json, os, re, resource, secrets, subprocess, sys, time
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+BASE=Path('/etc/f50pro-camera')
+RUN=Path('/tmp/f50pro-camera')
+STATE=RUN/'state.json'
+FF='/opt/f50pro-video/ffmpeg'
+VIEWS=('first','second')
+LABELS={'timeout':'连接超时','transport':'中继连接失败','offline':'中继不可用','missing':'未找到摄像头',
+        'busy':'中继繁忙','decode':'未解出首帧','error':'检测失败','pending':'检测中…','memory':'可用内存不足'}
+def failed(reason):
+    return dict(ok=False,reason=reason,text=LABELS[reason])
+
+def frame(data,ms):
+    # framecrc describes the decoded raw YUV frame, not the encoded packets.
+    dims=re.findall(rb'(?m)^#dimensions 0: (\d+)x(\d+)\s*$',data)
+    frames=re.findall(rb'(?m)^0,\s*-?\d+,\s*-?\d+,\s*\d+,\s*(\d+),',data)
+    if len(dims)!=1 or len(frames)!=1 or b'#codec_id 0: rawvideo' not in data:return failed('decode')
+    x,y=map(int,dims[0])
+    if not (0<x<=4096 and 0<y<=4096 and x%2==y%2==0 and int(frames[0])==x*y*3//2):return failed('decode')
+    return dict(ok=True,reason='ok',width=x,height=y,ms=ms,text=f'首帧 {ms/1000:.1f} 秒 · {x}×{y}')
+
+def decoder():
+    os.chdir('/')
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    resource.setrlimit(resource.RLIMIT_CPU,(5,6))
+    resource.setrlimit(resource.RLIMIT_AS,(480*1024**2,)*2)
+    args=['ffmpeg','-hide_banner','-nostdin','-filter_threads','1','-loglevel','error','-xerror',
+          '-protocol_whitelist','pipe','-f','mov','-enable_drefs','0','-use_absolute_path','0',
+          '-probesize','256k','-analyzeduration','32000','-threads','1','-i','pipe:0',
+          '-map','0:v:0','-an','-sn','-dn','-frames:v','1','-pix_fmt','yuv420p',
+          '-c:v','rawvideo','-threads','1','-f','framecrc','pipe:1']
+    os.execve(FF,args,{'MALLOC_ARENA_MAX':'2','LC_ALL':'C'})
+
+def probe(name):
+    if name not in VIEWS: return failed('error')
+    host=str(ipaddress.IPv4Address((BASE/'host').read_text().strip()))
+    user=(BASE/'user').read_text().strip()
+    if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_.-]{0,31}',user): return failed('error')
+    ssh=['/usr/bin/dbclient','-T','-o','BatchMode=yes','-o','PasswordAuthentication=no',
+         '-o','StrictHostKeyChecking=yes','-o','DisableTrivialAuth=yes','-I','22',
+         '-i',str(BASE/'identity'),user+'@'+host,name]
+    child=['/bin/setpriv','--nnp',sys.executable,'-IB',__file__,'decoder']
+    start=time.monotonic()
+    with subprocess.Popen(ssh,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          env={'PATH':'/usr/bin:/bin','HOME':'/root'}) as con:
+        try:
+            try:
+                r=subprocess.run(child,stdin=con.stdout,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=24)
+            except subprocess.TimeoutExpired:return failed('timeout')
+            ms=round((time.monotonic()-start)*1000)
+            if r.returncode==0:return frame(r.stdout,ms)
+            code=con.poll()
+            return failed({1:'transport',255:'transport',66:'missing',69:'offline',74:'timeout',75:'busy'}.get(code,'decode'))
+        finally:
+            con.stdout.close()
+            if con.poll() is None:
+                con.terminate()
+                try:con.wait(timeout=1)
+                except subprocess.TimeoutExpired:con.kill()
+
+def save(r):
+    tmp=RUN/('state.'+r['id'])
+    tmp.write_text(json.dumps(r,ensure_ascii=False))
+    tmp.replace(STATE)
+
+def work(ref):
+    r=json.loads(STATE.read_text())
+    if r['id']!=ref:return
+    free=int(re.search(r'MemAvailable:\s*(\d+)',Path('/proc/meminfo').read_text())[1])
+    if free<220*1024:
+        for k in VIEWS:r[k]=failed('memory')
+    else:
+        with ThreadPoolExecutor(2) as pool:
+            jobs={pool.submit(probe,k):k for k in VIEWS}
+            for j in as_completed(jobs):
+                try:r[jobs[j]]=j.result()
+                except Exception:r[jobs[j]]=failed('error')
+                save(r)
+    r.update(done=True,finished=int(time.time()))
+    save(r)
+
+def start():
+    RUN.mkdir(mode=0o700,exist_ok=True)
+    if RUN.is_symlink() or RUN.stat().st_uid!=0 or RUN.stat().st_mode&0o077:raise PermissionError()
+    with (RUN/'lock').open('a') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(.12)
+            active=json.loads(STATE.read_text())
+            if not active['done'] and 0<=time.time()-active['ts']<32:return active
+            raise TimeoutError()
+        try:prev=json.loads(STATE.read_text())
+        except (OSError,ValueError):prev={}
+        if prev.get('done') and 0<=time.time()-prev['ts']<13:
+            return dict(done=True,id=secrets.token_hex(8),ts=int(time.time()),**{k:failed('busy') for k in VIEWS})
+        r=dict(done=False,id=secrets.token_hex(8),ts=int(time.time()),**{k:failed('pending') for k in VIEWS})
+        save(r)
+        subprocess.Popen([sys.executable,'-IB',__file__,'worker',r['id']],stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True,
+                         close_fds=True,pass_fds=(lock.fileno(),))
+        return r
+
+if __name__=='__main__':
+    os.umask(0o077)
+    if sys.argv[1:] == ['decoder']:decoder()
+    elif sys.argv[1:] == ['start']:print(json.dumps(start(),ensure_ascii=False))
+    elif len(sys.argv)==3 and sys.argv[1]=='worker' and re.fullmatch('[0-9a-f]{16}',sys.argv[2]):work(sys.argv[2])
+    else:sys.exit(64)

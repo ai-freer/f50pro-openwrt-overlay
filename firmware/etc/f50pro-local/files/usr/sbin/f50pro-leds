@@ -1,0 +1,462 @@
+#!/usr/bin/ucode
+// F50 Pro Event-Driven LED Controller with Custom Mode Rules
+// Supports independent Wi-Fi + Signal lamp colors & effects per operating mode
+// (e.g. Wi-Fi Repeater + OpenClash ON/OFF, Cellular + OpenClash ON/OFF, VoWiFi, Tailscale, Macros).
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+import * as uloop from 'uloop';
+import * as rtnl from 'rtnl';
+import { palette, colours, output, boot_colours } from 'mu300.f50pro-led';
+
+if (trim(fs.readfile('/etc/mu300/model') || '') != 'f50pro') exit(0);
+uloop.init();
+const bus = ubus.connect();
+if (!bus) die('F50 Pro LEDs: ubus unavailable\n');
+
+const cfg = uci.cursor();
+const FLASH_LOCK = '/run/f50pro-led-flash.lock';
+const KEYS_RUN_DIR = '/run/f50pro-keys';
+const PREVIEW_FILE = KEYS_RUN_DIR + '/led-preview.json';
+const STATE_OUT_FILE = KEYS_RUN_DIR + '/led-state.json';
+const DATA_MODE_FILE = '/etc/f50pro-data-mode';
+const LAST_MACRO_FILE = KEYS_RUN_DIR + '/last-macro';
+const VOWIFI_STATUS_FILE = '/run/f50pro-vowifi/status.json';
+const VOWIFI_PID_FILE = '/run/f50pro-vowifi/daemon.pid';
+
+const VALID_EFFECTS = ['solid', 'slow', 'fast', 'double'];
+
+let last = {};
+let last_state_json = '';
+let booting = !fs.stat('/run/f50pro-led-ready');
+let step = 0;
+let animation = null;
+let effect_timer = null;
+let effect_tick = 0;
+let retry_timer = null;
+let preview_timer = null;
+let watch_timer = null;
+let refresh_leds = null;
+let active_plan = {
+	wifi_color: 'off',
+	wifi_effect: 'solid',
+	net_color: 'off',
+	net_effect: 'solid'
+};
+
+function readjson(path) {
+	try {
+		return json(fs.readfile(path) || 'null');
+	} catch (e) {
+		return null;
+	}
+}
+
+function write_state_atomic(obj) {
+	let payload = sprintf('%J\n', obj);
+	if (payload === last_state_json) return;
+	if (!fs.stat(KEYS_RUN_DIR)) {
+		fs.mkdir(KEYS_RUN_DIR, 0700);
+	}
+	let tmp = STATE_OUT_FILE + '.tmp';
+	let fh = fs.open(tmp, 'w', 0600);
+	if (!fh) return;
+	let ok = (fh.write(payload) == length(payload)) && fh.flush();
+	fh.close();
+	if (ok && fs.rename(tmp, STATE_OUT_FILE)) {
+		last_state_json = payload;
+	} else {
+		fs.unlink(tmp);
+	}
+}
+
+function is_procd_service_running(svc_name) {
+	let res = bus.call('service', 'list', { name: svc_name });
+	if (!res || !res[svc_name] || type(res[svc_name].instances) != 'object') return false;
+	for (let k, inst in res[svc_name].instances) {
+		if (inst && inst.running === true) return true;
+	}
+	return false;
+}
+
+function is_vowifi_registered() {
+	let raw_pid = trim(fs.readfile(VOWIFI_PID_FILE) || '');
+	if (!match(raw_pid, /^[0-9]+$/)) return false;
+	let cmdline = fs.readfile('/proc/' + raw_pid + '/cmdline') || '';
+	if (index(cmdline, 'f50pro-vowifi') < 0 || index(cmdline, '--daemon') < 0) return false;
+	let st = readjson(VOWIFI_STATUS_FILE);
+	if (!st || type(st.slots) != 'object') return false;
+	for (let k, sl in st.slots) {
+		if (sl && sl.registered === true) return true;
+	}
+	return false;
+}
+
+function detect_data_mode() {
+	let m = trim(fs.readfile(DATA_MODE_FILE) || '');
+	if (m == 'wifi_only' || m == 'cell_only') return m;
+	let routes = rtnl.request(rtnl.const.RTM_GETROUTE, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET }) || [];
+	let best_oif = null, best_prio = null;
+	for (let r in routes) {
+		if (r.table != 254 || (r.dst && r.dst != '0.0.0.0/0') || !r.oif) continue;
+		let p = r.priority ?? 0;
+		if (best_prio == null || p < best_prio) {
+			best_prio = p;
+			best_oif = r.oif;
+		}
+	}
+	if (best_oif != null) {
+		return match(best_oif, /sta|wwan/) ? 'wifi_only' : 'cell_only';
+	}
+	cfg.unload('network');
+	let wan_dis = cfg.get('network', 'wan', 'disabled');
+	let wan_auto = cfg.get('network', 'wan', 'auto');
+	if (wan_dis == '1' || wan_auto == '0') return 'wifi_only';
+	let wwan_def = cfg.get('network', 'wwan', 'defaultroute');
+	if (wwan_def == '0') return 'cell_only';
+	let wan_m = int(cfg.get('network', 'wan', 'metric') || '10');
+	let wwan_m = int(cfg.get('network', 'wwan', 'metric') || '40');
+	return (wwan_m < wan_m) ? 'wifi_only' : 'cell_only';
+}
+
+function detect_live_state() {
+	return {
+		data_mode: detect_data_mode(),
+		openclash: is_procd_service_running('openclash') ? 'on' : 'off',
+		tailscale: is_procd_service_running('tailscale') ? 'on' : 'off',
+		vowifi: is_vowifi_registered() ? 'registered' : 'unregistered',
+		macro: trim(fs.readfile(LAST_MACRO_FILE) || '')
+	};
+}
+
+function sanitize_color(c, allow_default) {
+	if (allow_default && (c == 'default' || !c)) return 'default';
+	return (c in palette) ? c : (allow_default ? 'default' : 'off');
+}
+
+function sanitize_effect(e) {
+	return (e in VALID_EFFECTS) ? e : 'solid';
+}
+
+function effect_on(effect, tick) {
+	if (effect == 'slow') return ((tick >> 2) & 1) == 0;       // 1000ms on / 1000ms off (250ms tick)
+	if (effect == 'fast') return (tick & 1) == 0;              // 250ms on / 250ms off
+	if (effect == 'double') {
+		let phase = tick % 10;                                 // 2.5s cycle: on-off-on-off*7
+		return (phase == 0 || phase == 2);
+	}
+	return true;
+}
+
+// Acquire shared non-blocking lock on /run/f50pro-led-flash.lock so short-press button
+// feedback animations never get clobbered mid-flash. Fail-closed on lock open/acquisition failure!
+function with_flash_lock(fn) {
+	let lf = fs.open(FLASH_LOCK, 'ae', 0600);
+	if (!lf || !lf.lock('sn')) {
+		if (lf) lf.close();
+		last = {};
+		if (!retry_timer) {
+			retry_timer = uloop.timer(180, () => {
+				retry_timer = null;
+				refresh_leds();
+			});
+		}
+		return false;
+	}
+	fn();
+	lf.lock('u');
+	lf.close();
+	return true;
+}
+
+function lamp_raw(bank, colour) {
+	let values = output(
+		bank,
+		colour,
+		cfg.get('system', 'mu300_leds', bank == 'net' ? 'signal_brightness' : 'wifi_brightness'),
+		cfg.get('system', 'mu300_leds', bank == 'net' ? 'signal' : 'wifi')
+	);
+	let key = sprintf('%J', values);
+	if (last[bank] === key) return;
+	let ok = true;
+	// Match stock break-before-make sequence: clear every channel before enabling new emitters.
+	for (let value in values) {
+		let base = '/sys/class/leds/' + value.node;
+		if (!fs.stat(base + '/brightness')) { ok = false; continue; }
+		if (fs.stat(base + '/trigger')) {
+			if (fs.writefile(base + '/trigger', 'none\n') != 5) ok = false;
+		}
+		if (fs.writefile(base + '/brightness', '0\n') != 2) ok = false;
+	}
+	if (ok) {
+		for (let value in values) {
+			if (value.brightness) {
+				let text = value.brightness + '\n';
+				if (fs.writefile('/sys/class/leds/' + value.node + '/brightness', text) != length(text)) ok = false;
+			}
+		}
+	}
+	if (ok) last[bank] = key;
+	else delete last[bank];
+}
+
+function apply_plan_tick() {
+	let wc = (active_plan.wifi_color != 'off' && effect_on(active_plan.wifi_effect, effect_tick))
+		? active_plan.wifi_color
+		: 'off';
+	let nc = (active_plan.net_color != 'off' && effect_on(active_plan.net_effect, effect_tick))
+		? active_plan.net_color
+		: 'off';
+	with_flash_lock(() => {
+		lamp_raw('net', nc);
+		lamp_raw('wifi', wc);
+	});
+}
+
+function schedule_effect_timer() {
+	let need_blink = (
+		(active_plan.wifi_color != 'off' && active_plan.wifi_effect != 'solid') ||
+		(active_plan.net_color != 'off' && active_plan.net_effect != 'solid')
+	);
+	if (!need_blink) {
+		if (effect_timer) {
+			effect_timer.cancel();
+			effect_timer = null;
+		}
+		effect_tick = 0;
+		return;
+	}
+	if (!effect_timer) {
+		effect_timer = uloop.timer(250, () => {
+			effect_tick++;
+			apply_plan_tick();
+			if (effect_timer) effect_timer.set(250);
+		});
+	}
+}
+
+let watch_ticks = 0;
+function schedule_watch_timer(need_watch) {
+	if (!need_watch) {
+		if (watch_timer) {
+			watch_timer.cancel();
+			watch_timer = null;
+		}
+		watch_ticks = 0;
+		return;
+	}
+	if (!watch_timer) {
+		watch_timer = uloop.timer(3000, () => {
+			watch_ticks++;
+			// Periodically force hardware rewrite every ~30s so a crashed external flasher self-heals.
+			if (watch_ticks % 10 == 0) last = {};
+			refresh_leds();
+			if (watch_timer) watch_timer.set(3000);
+		});
+	}
+}
+
+// Never unlink PREVIEW_FILE in the reader: avoids deleting a newer preview replaced concurrently!
+function read_preview() {
+	let pv = readjson(PREVIEW_FILE);
+	if (!pv || type(pv) != 'object') return null;
+	let until = int(pv.until || 0);
+	let now = time();
+	if (until <= now || until > now + 15) {
+		return null;
+	}
+	return {
+		wifi_color: sanitize_color(pv.wifi_color, true),
+		wifi_effect: sanitize_effect(pv.wifi_effect),
+		net_color: sanitize_color(pv.net_color, true),
+		net_effect: sanitize_effect(pv.net_effect),
+		name: '' + (pv.name || '灯光预览'),
+		remaining_ms: (until - now) * 1000
+	};
+}
+
+function stock_colors() {
+	cfg.unload('unisoc_modem');
+	let selected = trim(fs.readfile('/run/mu300-data-sim-actual') ||
+		cfg.get('unisoc_modem', 'main', 'data_sim') || '');
+	let slot = selected == '0' ? 0 : (selected == '1' ? 1 : null);
+	let registered = false, nr = false;
+	if (slot != null) {
+		for (let suffix in ['', '-nr']) {
+			let value = readjson('/run/mu300-registration/slot' + slot + suffix + '.json');
+			if (value?.slot === slot && value.stat in [1, 5, 9, 10]) {
+				registered = true;
+				if (suffix == '-nr' || value.rat in [11, 12, 13, 15]) nr = true;
+			}
+		}
+	}
+	let device = cfg.get('unisoc_modem', 'main', 'wifi_device') || 'wlan0';
+	let ap = null;
+	for (let cand in [device, 'phy0-ap0']) {
+		if (!cand || !match(cand, /^[a-zA-Z0-9_.:-]{1,15}$/)) continue;
+		let res = bus.call('hostapd.' + cand, 'get_status', {});
+		if (res && res.status == 'ENABLED') { ap = res; break; }
+		if (!ap && res) ap = res;
+	}
+	if (!ap || ap.status != 'ENABLED') {
+		for (let obj in (bus.list() || [])) {
+			if (substr(obj, 0, 8) != 'hostapd.') continue;
+			let res = bus.call(obj, 'get_status', {});
+			if (res && res.status == 'ENABLED') { ap = res; break; }
+		}
+	}
+	let band = ap?.status == 'ENABLED' ? (ap.freq >= 4900 ? '5g' : (ap.freq >= 2400 && ap.freq < 2500 ? '2g' : null)) : null;
+	let settings = {};
+	for (let name in ['signal_4g', 'signal_5g', 'signal_offline', 'wifi_2g', 'wifi_5g'])
+		settings[name] = cfg.get('system', 'mu300_leds', name);
+	return colours(registered, nr, band, settings);
+}
+
+function match_cond(rule_val, live_val) {
+	if (!rule_val || rule_val == 'any') return true;
+	return rule_val == live_val;
+}
+
+refresh_leds = function() {
+	cfg.unload('system');
+	if (booting && cfg.get('system', 'mu300_leds', 'boot_animation') == '0') {
+		booting = false;
+		if (animation) animation.cancel();
+	}
+	if (booting) {
+		let value = boot_colours(step++);
+		with_flash_lock(() => {
+			lamp_raw('net', value.net);
+			lamp_raw('wifi', value.wifi);
+		});
+		return;
+	}
+
+	let stock = stock_colors();
+	let wc = stock.wifi, we = 'solid';
+	let nc = stock.net, ne = 'solid';
+	let matched_id = '', matched_name = '系统默认';
+	cfg.unload('f50pro_keys');
+	let custom_enabled = (cfg.get('f50pro_keys', 'main', 'custom_led_modes') == '1');
+	let has_rules = false;
+	let live = null;
+
+	// Temporary live preview overrides steady mode for up to 10s
+	let pv = read_preview();
+	if (pv) {
+		wc = (pv.wifi_color == 'default') ? stock.wifi : pv.wifi_color;
+		we = pv.wifi_effect;
+		nc = (pv.net_color == 'default') ? stock.net : pv.net_color;
+		ne = pv.net_effect;
+		matched_id = '_preview';
+		matched_name = pv.name;
+		if (preview_timer) preview_timer.cancel();
+		preview_timer = uloop.timer(pv.remaining_ms + 200, () => {
+			preview_timer = null;
+			refresh_leds();
+		});
+	} else {
+		if (preview_timer) {
+			preview_timer.cancel();
+			preview_timer = null;
+		}
+		if (custom_enabled) {
+			live = detect_live_state();
+			let matched = null;
+			cfg.foreach('f50pro_keys', 'led_rule', (r) => {
+				if (r.enabled == '0') return;
+				has_rules = true;
+				if (matched) return;
+				if (!match_cond(r.data_mode, live.data_mode)) return;
+				if (!match_cond(r.openclash, live.openclash)) return;
+				if (!match_cond(r.vowifi, live.vowifi)) return;
+				if (!match_cond(r.tailscale, live.tailscale)) return;
+				if (!match_cond(r.macro, live.macro)) return;
+				matched = r;
+			});
+			if (matched) {
+				let rwc = sanitize_color(matched.wifi_color, true);
+				let rnc = sanitize_color(matched.net_color, true);
+				wc = (rwc == 'default') ? stock.wifi : rwc;
+				we = sanitize_effect(matched.wifi_effect);
+				nc = (rnc == 'default') ? stock.net : rnc;
+				ne = sanitize_effect(matched.net_effect);
+				matched_id = matched['.name'] || '';
+				matched_name = matched.name || matched_id;
+			}
+		}
+	}
+
+	let plan_changed = (
+		active_plan.wifi_color != wc || active_plan.wifi_effect != we ||
+		active_plan.net_color != nc || active_plan.net_effect != ne
+	);
+	active_plan = { wifi_color: wc, wifi_effect: we, net_color: nc, net_effect: ne };
+	if (plan_changed) effect_tick = 0;
+
+	apply_plan_tick();
+	schedule_effect_timer();
+	schedule_watch_timer(custom_enabled && has_rules);
+
+	write_state_atomic({
+		custom_enabled: custom_enabled,
+		preview: !!pv,
+		matched_rule_id: matched_id,
+		matched_rule_name: matched_name,
+		wifi_color: wc,
+		wifi_effect: we,
+		net_color: nc,
+		net_effect: ne,
+		live: live || {}
+	});
+};
+
+const listeners = [];
+for (let name in ['mu300.registration', 'mu300.sim-state', 'network.interface',
+	'f50pro.led', 'f50pro.config']) {
+	let ev_name = name;
+	let listener = bus.listener(ev_name, () => {
+		// Explicit f50pro.led refresh (e.g. after button flash or external LED tool) forces full hardware rewrite.
+		if (ev_name == 'f50pro.led') last = {};
+		refresh_leds();
+	});
+	if (!listener) die('F50 Pro LEDs: event subscription failed\n');
+	push(listeners, listener);
+}
+const linkEvents = rtnl.listener((event) => {
+	cfg.unload('unisoc_modem');
+	let device = cfg.get('unisoc_modem', 'main', 'wifi_device') || 'wlan0';
+	let ev_dev = event.msg?.dev || '';
+	if (ev_dev == device || ev_dev == 'phy0-ap0' || match(ev_dev, /^phy[0-9]+-ap[0-9]+$/)) refresh_leds();
+}, [rtnl.const.RTM_NEWLINK, rtnl.const.RTM_DELLINK], [rtnl.const.RTNLGRP_LINK]);
+if (!linkEvents) die('F50 Pro LEDs: link event subscription failed\n');
+let routeEvents = null;
+if ('RTNLGRP_IPV4_ROUTE' in rtnl.const && 'RTM_NEWROUTE' in rtnl.const && 'RTM_DELROUTE' in rtnl.const) {
+	routeEvents = rtnl.listener(() => {
+		refresh_leds();
+	}, [rtnl.const.RTM_NEWROUTE, rtnl.const.RTM_DELROUTE], [rtnl.const.RTNLGRP_IPV4_ROUTE]);
+}
+
+let ready = bus.listener('f50pro.boot', () => {
+	booting = false;
+	if (animation) animation.cancel();
+	refresh_leds();
+});
+if (!ready) die('F50 Pro LEDs: boot event subscription failed\n');
+push(listeners, ready);
+
+if (fs.stat('/run/f50pro-led-ready')) booting = false;
+if (booting) animation = uloop.timer(250, () => {
+	refresh_leds();
+	if (booting) animation.set(250);
+});
+
+const term = uloop.signal(15, () => uloop.end());
+const intr = uloop.signal(2, () => uloop.end());
+refresh_leds();
+uloop.run();
+if (animation) animation.cancel();
+if (effect_timer) effect_timer.cancel();
+if (retry_timer) retry_timer.cancel();
+if (preview_timer) preview_timer.cancel();
+if (watch_timer) watch_timer.cancel();

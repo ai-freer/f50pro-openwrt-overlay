@@ -1,0 +1,277 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+function run_cmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p)
+		return { rc: -1, out: '' };
+	let out = p.read('all') ?? '';
+	let rc = p.close();
+	return { rc: rc ?? 0, out: trim(out) };
+}
+
+function try_json(s) {
+	if (!s || length(s) == 0)
+		return null;
+	try {
+		return json(s);
+	} catch (e) {
+		return null;
+	}
+}
+
+function abs_f(x) {
+	return x < 0 ? -x : x;
+}
+
+function round1(x) {
+	return int(x * 10 + 0.5) / 10;
+}
+
+function get_sim_info() {
+	let psim = try_json(run_cmd('/opt/mu300/bin/mu300-physical-sim status 2>/dev/null').out) ?? {};
+	let dash = try_json(run_cmd("ubus call mu300dash status '{}' 2>/dev/null").out) ?? {};
+	let aliases = psim.aliases ?? {};
+	let logical = psim.logical_cards ?? [];
+	let active = psim.active_card;
+	let standby = null;
+	for (let c in logical) {
+		if (c != active)
+			standby = c;
+	}
+	let temps = (dash.info && dash.info.temps) ? dash.info.temps : null;
+	let wan_up = (dash.info && dash.info.wan) ? (dash.info.wan.up == 1) : null;
+	let data_slot = sprintf('%s', (dash.info && dash.info.modem && dash.info.modem.data_sim != null) ? dash.info.modem.data_sim : 1);
+	let sig_obj = try_json(run_cmd(sprintf("ubus call mu300dash signal '{\"slot\":\"%s\"}' 2>/dev/null", data_slot)).out) ?? {};
+	let sdata = sig_obj.sig ?? {};
+	let src = sig_obj.sig_src ?? null;
+	let rat = src ? uc(src) : null;
+	let band = sdata.band ?? null;
+	let band_label = (rat && band != null)
+		? sprintf('%s %s%s', rat, rat == 'NR' ? 'n' : 'B', band)
+		: rat;
+	return {
+		active_card: active,
+		active_alias: active != null ? (aliases[sprintf('%s', active)] ?? '') : '',
+		standby_card: standby,
+		standby_alias: standby != null ? (aliases[sprintf('%s', standby)] ?? '') : '',
+		logical_cards: logical,
+		aliases: aliases,
+		data_slot: int(data_slot),
+		rat: rat,
+		band: band,
+		band_label: band_label,
+		pci: sdata.pci ?? null,
+		rsrp: sdata.rsrp ?? null,
+		rsrq: sdata.rsrq ?? null,
+		sinr: sdata.sinr ?? null,
+		soc_temp: temps ? (temps.soc ?? null) : null,
+		wan_up: wan_up
+	};
+}
+
+function get_ping_stats(target, count) {
+	let res_v = run_cmd(sprintf('ping -c %d -W 2 %s 2>&1; true', count, target));
+	let rtts = [];
+	let loss_pct = 100;
+	for (let line in split(res_v.out, '\n')) {
+		let m = match(line, /time[=<]([0-9.]+)\s*ms/);
+		if (m)
+			push(rtts, +m[1]);
+		let lm = match(line, /([0-9]+)% packet loss/);
+		if (lm)
+			loss_pct = +lm[1];
+	}
+	let avg_ms = null;
+	let jitter_ms = null;
+	if (length(rtts) > 0) {
+		let sum = 0;
+		for (let r in rtts) sum += r;
+		avg_ms = round1(sum / length(rtts));
+		if (length(rtts) > 1) {
+			let dsum = 0;
+			for (let i = 1; i < length(rtts); i++)
+				dsum += abs_f(rtts[i] - rtts[i - 1]);
+			jitter_ms = round1(dsum / (length(rtts) - 1));
+		} else {
+			jitter_ms = 0;
+		}
+	}
+	let advice = '异常：无响应，建议检查蜂窝连接或切卡';
+	if (loss_pct == 0 && avg_ms != null && avg_ms <= 80 && jitter_ms <= 25) {
+		advice = '良好：适合视频会议/语音通话';
+	} else if (loss_pct <= 10 && avg_ms != null && avg_ms <= 150) {
+		advice = '一般：可参会，建议避免同时大流量下载';
+	} else if (length(rtts) > 0) {
+		advice = '偏弱：延迟或抖动偏高，建议切换备用卡或挪位';
+	}
+	return {
+		target: target,
+		sent: count,
+		received: length(rtts),
+		loss_pct: loss_pct,
+		avg_ms: avg_ms,
+		jitter_ms: jitter_ms,
+		advice: advice
+	};
+}
+
+function check_direct() {
+	let code = run_cmd("curl -s -o /dev/null -m 5 -w '%{http_code}' https://www.baidu.com/ 2>/dev/null; true").out;
+	if (!length(code)) code = '000';
+	let aaaa = run_cmd("nslookup -type=AAAA www.baidu.com 127.0.0.1 2>/dev/null | grep -E 'Address.*:' | grep -v '127\\.0\\.0\\.1' | wc -l").out;
+	return {
+		ok: (code == '200' || code == '301' || code == '302'),
+		http_code: code,
+		ipv6_aaaa_hits: int(aaaa ?? '0')
+	};
+}
+
+// Start before the public checks so home timeouts do not add to their latency.
+function start_home() {
+	return fs.popen('timeout 14 /opt/mu300/bin/f50pro-homecheck 2>/dev/null', 'r');
+}
+
+function finish_home(p) {
+	if (p) {
+		let h = try_json(p.read('all'));
+		let rc = p.close();
+		if (!rc && h?.channel?.reason && h?.services?.reason) return h;
+	}
+	return { ok:false, reason:'error', checked_at:time(),
+		channel:{ ok:false, reason:'error', text:'检测失败' },
+		services:{ ok:false, reason:'skipped', text:'未检测' } };
+}
+
+function check_proxy() {
+	let pid = run_cmd('pidof clash_meta clash mihomo 2>/dev/null | awk "{print \\$1}"').out;
+	let running = (length(pid) > 0);
+	let port = null;
+	let http_code = '000';
+	if (running) {
+		for (let p in [7893, 7890]) {
+			let l = run_cmd(sprintf("if ss -lnt 2>/dev/null | grep -q ':%d ' || netstat -lnt 2>/dev/null | grep -q ':%d '; then echo 1; else echo 0; fi", p, p)).out;
+			if (l == '1') {
+				port = p;
+				break;
+			}
+		}
+		if (port != null) {
+			http_code = run_cmd(sprintf("curl -s -o /dev/null -m 8 -w '%%{http_code}' -x http://127.0.0.1:%d https://www.gstatic.com/generate_204 2>/dev/null; true", port)).out;
+			if (!length(http_code)) http_code = '000';
+		}
+	}
+	return {
+		running: running,
+		mixed_port: port,
+		http_code: http_code,
+		ok: (running && http_code == '204')
+	};
+}
+
+if (ARGV[0] == '--home-only') {
+	printf('%s\n', sprintf('%J', finish_home(start_home())));
+	exit(0);
+}
+let json_mode = false;
+for (let a in ARGV) {
+	if (a == '--json')
+		json_mode = true;
+}
+
+function get_uplink_info(sim) {
+	let rep = try_json(run_cmd("ubus call f50pro-repeater status '{}' 2>/dev/null").out) ?? {};
+	let def_dev = rep.default_route?.dev ?? '';
+	if (!length(def_dev)) {
+		let r = run_cmd("ip -4 route show default 2>/dev/null").out;
+		let m = match(r, /\bdev\s+([a-zA-Z0-9_.-]+)/);
+		if (m) def_dev = m[1];
+	}
+	let kind = def_dev == '' ? 'none' : (match(def_dev, /sta|wwan/) ? 'wifi' : 'cell');
+	let ssid = rep.sta?.ssid ?? '';
+	let label = kind == 'wifi'
+		? ('Wi-Fi 中继' + (ssid ? '（' + ssid + '）' : ''))
+		: (kind == 'cell'
+			? ('流量卡' + (sim?.active_alias ? '（' + sim.active_alias + '）' : ''))
+			: '无默认出口');
+	return {
+		dev: def_dev,
+		kind: kind,
+		mode: rep.route_mode ?? null,
+		ssid: ssid,
+		wifi_connected: !!rep.sta?.connected,
+		cell_wan_up: sim?.wan_up ?? null,
+		label: label
+	};
+}
+
+function evaluate_advice(ping, direct, uplink) {
+	if (!uplink || uplink.kind == 'none')
+		return '异常：当前无可用默认出口，不建议视频会议';
+	if (!direct || !direct.ok) {
+		if ((ping?.received ?? 0) > 0)
+			return sprintf('异常：Ping 可达但公网 HTTPS 失败（HTTP %s），不建议视频会议，请检查认证页、DNS 或切换线路', direct?.http_code ?? '000');
+		return '异常：公网连接无响应，不建议视频会议，请检查当前出口或切卡';
+	}
+	let scope = uplink.kind == 'wifi'
+		? sprintf('（当前测得为 %s 表现，非流量卡质量）', uplink.label)
+		: '（当前测得为流量卡直连表现，未含上行带宽压测）';
+	let loss_pct = ping?.loss_pct ?? 100;
+	let avg_ms = ping?.avg_ms ?? null;
+	let jitter_ms = ping?.jitter_ms ?? null;
+	if (loss_pct == 0 && avg_ms != null && avg_ms <= 80 && jitter_ms != null && jitter_ms <= 25)
+		return '良好：适合视频会议/语音通话' + scope;
+	if (loss_pct <= 10 && avg_ms != null && avg_ms <= 150)
+		return '一般：可参会，建议避免同时大流量下载' + scope;
+	if ((ping?.received ?? 0) > 0)
+		return '偏弱：延迟或抖动偏高，建议切换备用卡或挪位' + scope;
+	return '异常：Ping 无响应，虽公网 HTTPS 可达但链路不稳，不建议视频会议';
+}
+
+let home_job = start_home();
+let sim_info = get_sim_info();
+let uplink_info = get_uplink_info(sim_info);
+let ping_info = get_ping_stats('223.5.5.5', 6);
+let direct_info = check_direct();
+ping_info.advice = evaluate_advice(ping_info, direct_info, uplink_info);
+
+let report = {
+	sim: sim_info,
+	uplink: uplink_info,
+	ping: ping_info,
+	channels: {
+		direct: direct_info,
+		home: finish_home(home_job),
+		proxy: check_proxy()
+	}
+};
+
+if (json_mode) {
+	printf('%s\n', sprintf('%J', report));
+	exit(0);
+}
+
+let s = report.sim;
+let u = report.uplink;
+let p = report.ping;
+let d = report.channels.direct;
+let h = report.channels.home;
+let x = report.channels.proxy;
+
+printf('=== F50 Pro Netcheck ===\n');
+printf('Uplink: %s (dev=%s mode=%s)\n', u.label, u.dev || '-', u.mode ?? '-');
+printf('SIM: active=card %s (%s) | standby=card %s (%s)\n',
+	s.active_card ?? '-', s.active_alias || '-',
+	s.standby_card ?? '-', s.standby_alias || '-');
+printf('Signal: %s pci=%s rsrp=%s rsrq=%s sinr=%s | SoC=%s°C\n',
+	s.band_label ?? s.rat ?? '-', s.pci ?? '-', s.rsrp ?? '-', s.rsrq ?? '-', s.sinr ?? '-', s.soc_temp ?? '-');
+printf('Ping (%s x%d): avg=%sms jitter=%sms loss=%d%%\n',
+	p.target, p.sent, p.avg_ms ?? '-', p.jitter_ms ?? '-', p.loss_pct);
+printf('Meeting: %s\n', p.advice);
+printf('Direct: ok=%s http=%s ipv6_aaaa=%d\n',
+	d.ok ? 'yes' : 'no', d.http_code, d.ipv6_aaaa_hits);
+printf('Home tunnel: %s / Services: %s\n', h.channel.text, h.services.text);
+printf('Proxy (OpenClash): running=%s port=%s http=%s\n',
+	x.running ? 'yes' : 'no', x.mixed_port ?? '-', x.http_code);

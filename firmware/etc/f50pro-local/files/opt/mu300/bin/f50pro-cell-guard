@@ -1,0 +1,327 @@
+#!/usr/bin/ucode
+'use strict';
+
+// Leave-office cell-lock auto-unlock fallback daemon (Scheme B).
+// Zero AT polling during normal monitoring: inspects only local state/RAM files
+// every 10s, and runs a single live ubus signal confirmation before unlocking
+// after >=60s of continuous loss of service while a cell lock is active.
+
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as uloop from 'uloop';
+
+const BUSY_PATHS = [
+	'/run/mu300/sim-switching',
+	'/run/mu300/f50pro-switch-incomplete',
+	'/run/mu300/f50pro-route-pending-0',
+	'/run/mu300/f50pro-route-pending-1',
+	'/run/f50pro-card-profile.stopped',
+	'/etc/unisoc-modem/cards/switch-journal.json',
+	'/run/mu300/sim-active-unknown',
+	'/run/unisoc-data-sim-switch',
+	'/run/unisoc-modem-early-hook-pending',
+	'/run/mu300-radio-freeze',
+	'/run/mu300-mobile-data-manual-down',
+	'/run/unisoc-modem-lock-apply'
+];
+const LAST_UNLOCK_FILE = '/tmp/unisoc-modem/last-auto-unlock.json';
+const POLL_MS = 10000;
+const UNREG_THRESHOLD_SEC = 60;
+const COOLDOWN_SEC = 90;
+
+const cfg = uci.cursor();
+let last_slot = null;
+let unreg_since = null;
+let lock_key = null;
+let cooldown_until = null;
+
+function mono_sec() {
+	let raw = fs.readfile('/proc/uptime');
+	if (!raw) return time();
+	let m = match(raw, /^([0-9]+)/);
+	return m ? int(m[1]) : time();
+}
+
+function read_json(path) {
+	let t = fs.readfile(path);
+	if (t == null) return null;
+	try { return json(t); } catch (e) { return null; }
+}
+
+function state_dir(slot) {
+	return slot == '1' ? '/etc/unisoc-modem/lock-state.d/sim1' : '/etc/unisoc-modem/lock-state.d';
+}
+
+function dash_dir(slot) {
+	return slot == '1' ? '/tmp/unisoc-modem/sim1' : '/tmp/unisoc-modem';
+}
+
+function other_slot(slot) {
+	return slot == '1' ? '0' : '1';
+}
+
+function active_data_slot() {
+	cfg.unload('unisoc_modem');
+	let v = cfg.get('unisoc_modem', 'main', 'data_sim');
+	if (v !== '1' && v !== '0') return null;
+	let actual = trim(fs.readfile('/run/mu300-data-sim-actual') ?? '');
+	return actual == v ? v : null;
+}
+
+function is_busy(slot) {
+	for (let p in BUSY_PATHS) {
+		if (fs.stat(p)) return 'busy:' + p;
+	}
+	let rf = fs.readfile('/etc/mu300/sim-radio');
+	if (rf != null) {
+		let flags = trim(rf);
+		let idx = int(slot) * 2;
+		if (index(['0 0', '0 1', '1 0', '1 1'], flags) < 0) return 'unknown_radio';
+		if (substr(flags, idx, 1) == '0')
+			return 'radio_disabled';
+	}
+	let sim = read_json('/run/mu300-registration/sim' + slot + '.json');
+	if (!sim || sim.state != 'ready' || sim.slot !== int(slot) ||
+	    !fs.stat('/run/mu300-registration/sim-power' + slot))
+		return 'sim_not_ready';
+	return null;
+}
+
+function parse_cell_lines(path, nr_only) {
+	let out = [];
+	let raw = fs.readfile(path);
+	if (!raw) return out;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		let pat = nr_only ? /^nr:[0-9]+,[0-9]+$/ : /^(nr|lte):[0-9]+,[0-9]+$/;
+		if (match(s, pat))
+			push(out, s);
+	}
+	return out;
+}
+
+function locked_cells_for(slot) {
+	let seen = {};
+	let res = [];
+	let add = (c) => {
+		if (c && !seen[c]) {
+			seen[c] = true;
+			push(res, c);
+		}
+	};
+	for (let c in parse_cell_lines(state_dir(slot) + '/cell', false))
+		add(c);
+	let lk = read_json(dash_dir(slot) + '/lock.json');
+	if (lk && type(lk.cells) == 'array') {
+		for (let c in lk.cells) {
+			if (type(c) == 'string' && match(c, /^(nr|lte):[0-9]+,[0-9]+$/))
+				add(c);
+		}
+	}
+	let other = other_slot(slot);
+	let other_nr = parse_cell_lines(state_dir(other) + '/cell', true);
+	for (let c in other_nr)
+		add(c);
+	let olk = read_json(dash_dir(other) + '/lock.json');
+	if (olk && type(olk.cells) == 'array') {
+		for (let c in olk.cells) {
+			if (type(c) == 'string' && match(c, /^nr:[0-9]+,[0-9]+$/))
+				add(c);
+		}
+	}
+	return { cells: res, other_has_nr: length(other_nr) > 0 };
+}
+
+// One positive registration wins. Missing, malformed, stat=4 (unknown)
+// or unrecognized values cannot prove loss of service on either radio.
+function registration(eps, nr) {
+	let a = eps?.stat;
+	let b = nr?.stat;
+	for (let stat in [a,b]) {
+		if (type(stat) == 'int' && index([1,5,6,7,9,10], stat) >= 0) return true;
+	}
+	for (let stat in [a,b]) {
+		if (type(stat) != 'int' || index([0,2,3], stat) < 0) return null;
+	}
+	return false;
+}
+
+function is_registered(slot) {
+	let eps = read_json('/run/mu300-registration/slot' + slot + '.json');
+	let nr = read_json('/run/mu300-registration/slot' + slot + '-nr.json');
+	if ((eps?.slot != null && eps.slot !== int(slot)) ||
+	    (nr?.slot != null && nr.slot !== int(slot))) return null;
+	return registration(eps, nr);
+}
+
+function confirm_registered_live(slot) {
+	let p = fs.popen(sprintf("ubus -t 4 call mu300dash signal '{\"slot\":\"%s\"}' 2>/dev/null", slot), 'r');
+	if (!p) return null;
+	let out = p.read('all') ?? '';
+	if (p.close() !== 0) return null;
+	let j = null;
+	try { j = json(out); } catch (e) { return null; }
+	if (type(j) != 'object' || j.error || j.busy || (exists(j,'ok') && !j.ok) ||
+	    (j.slot != null && j.slot !== int(slot))) return null;
+	return registration(j.reg, j.reg5g);
+}
+
+function strip_nr_from_file(path) {
+	let raw = fs.readfile(path);
+	if (!raw) return false;
+	let kept = [];
+	let removed = false;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (!length(s)) continue;
+		if (match(s, /^nr:[0-9]+,[0-9]+$/)) {
+			removed = true;
+		} else {
+			push(kept, s);
+		}
+	}
+	if (!removed) return false;
+	let tmp = path + '.cg.' + time();
+	let body = length(kept) ? (join('\n', kept) + '\n') : '';
+	if (fs.writefile(tmp, body) !== length(body) || !fs.chmod(tmp, 384) ||
+	    fs.readfile(path) !== raw || !fs.rename(tmp, path)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function log_sys(msg) {
+	let safe = replace(msg, /'/g, '');
+	system(sprintf("logger -t f50pro-cell-guard '%s' 2>/dev/null", safe));
+}
+
+function run_unlock(slot, cells, other_has_nr, unreg_sec) {
+	let list_str = join(',', cells);
+	log_sys(sprintf('Slot %s unregistered %ds while cell-locked (%s); auto-releasing cell lock', slot, unreg_sec, list_str));
+	let cmd = sprintf('( . /usr/libexec/unisoc-modem/sim-scope.sh && sim_scope %s && /usr/libexec/unisoc-modem/lock apply cell off ) >/dev/null 2>&1', slot);
+	let rc = system(cmd);
+	let other = other_slot(slot);
+	let reason = rc == 0 ? 'ok' : 'unlock_failed';
+	// An unsuccessful lock command must never mutate the peer or publish
+	// any lock profile. A slot change during SFUN also invalidates the target.
+	if (rc == 0) {
+		if (active_data_slot() !== slot || fs.stat('/run/unisoc-data-sim-switch')) {
+			reason = 'slot_changed';
+		} else {
+			let other_changed = false;
+			if (other_has_nr) {
+				other_changed = strip_nr_from_file(state_dir(other) + '/cell');
+				if (other_changed) fs.unlink(dash_dir(other) + '/lock.json');
+				else reason = 'peer_cleanup_failed';
+			}
+			if (!fs.access('/opt/mu300/bin/f50pro-card-profile', 'x') ||
+			    system(sprintf('/opt/mu300/bin/f50pro-card-profile sync-slot %s >/dev/null 2>&1', slot)) != 0)
+				reason = 'profile_sync_failed';
+			else if (other_changed && system(sprintf('/opt/mu300/bin/f50pro-card-profile sync-slot %s >/dev/null 2>&1', other)) != 0)
+				reason = 'peer_sync_failed';
+		}
+	}
+	if (!fs.stat('/tmp/unisoc-modem'))
+		fs.mkdir('/tmp/unisoc-modem', 493);
+	let rec = {
+		ts: time(),
+		slot: int(slot),
+		released: rc == 0 ? cells : [],
+		ok: reason == 'ok',
+		reason: reason,
+		unreg_sec: unreg_sec,
+		rc: rc
+	};
+	fs.writefile(LAST_UNLOCK_FILE, sprintf('%J\n', rec));
+	log_sys(sprintf('Auto-unlock %s rc=%d for slot %s', reason, rc, slot));
+}
+
+function status_snapshot() {
+	let slot = active_data_slot();
+	if (slot == null) return { ok: 0, busy: 'unknown_slot', slot: null, registered: null, locked_cells: [] };
+	let busy = is_busy(slot);
+	let lk = locked_cells_for(slot);
+	let reg = is_registered(slot);
+	let last = read_json(LAST_UNLOCK_FILE);
+	return {
+		ok: 1,
+		slot: int(slot),
+		busy: busy,
+		registered: reg,
+		locked_cells: lk.cells,
+		threshold_sec: UNREG_THRESHOLD_SEC,
+		last_auto_unlock: last
+	};
+}
+
+for (let a in ARGV) {
+	if (a == '--status') {
+		printf('%J\n', status_snapshot());
+		exit(0);
+	}
+}
+
+function tick() {
+	let now = mono_sec();
+	let slot = active_data_slot();
+	if (slot == null) { unreg_since = null; return; }
+	if (last_slot != slot) {
+		last_slot = slot;
+		unreg_since = null;
+	}
+	if (cooldown_until != null && now < cooldown_until) {
+		unreg_since = null;
+		return;
+	}
+	if (is_busy(slot) != null) {
+		unreg_since = null;
+		return;
+	}
+	let lk = locked_cells_for(slot);
+	if (length(lk.cells) == 0) {
+		unreg_since = null;
+		return;
+	}
+	let key = join(';', lk.cells);
+	if (key !== lock_key) {
+		unreg_since = null;
+		lock_key = key;
+	}
+	if (is_registered(slot) !== false) {
+		unreg_since = null;
+		return;
+	}
+	if (unreg_since == null) {
+		unreg_since = now;
+		return;
+	}
+	let elapsed = now - unreg_since;
+	if (elapsed < UNREG_THRESHOLD_SEC)
+		return;
+	if (confirm_registered_live(slot) !== false || active_data_slot() !== slot ||
+	    is_busy(slot) != null || is_registered(slot) !== false ||
+	    join(';', locked_cells_for(slot).cells) !== key) {
+		unreg_since = null;
+		return;
+	}
+	run_unlock(slot, lk.cells, lk.other_has_nr, elapsed);
+	unreg_since = null;
+	cooldown_until = now + COOLDOWN_SEC;
+}
+
+uloop.init();
+let t = null;
+function schedule_next() {
+	t = uloop.timer(POLL_MS, () => {
+		try {
+			tick();
+		} catch (e) {
+			log_sys('tick error: ' + e);
+		}
+		schedule_next();
+	});
+}
+tick();
+schedule_next();
+uloop.run();

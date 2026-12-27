@@ -1,0 +1,614 @@
+{
+  "format": 1,
+  "scope": "Per-part attribution. Sources are cumulative for their respective contributions, not alternative licenses. Comparison counts are evidence of overlap, not ownership percentages.",
+  "sources": {
+    "kit": {
+      "project": "tanjiu90/f50pro-dualboot-kit",
+      "version": "v1.4.1",
+      "commit": "27d4be6a54fb47e404104a3d7cf9e9fb742618e5",
+      "scope": "Original upstream contributions only",
+      "license": "PolyForm-Noncommercial-1.0.0",
+      "notices": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "archive": "f50pro-base-openwrt-25.12.6-pack.tar.xz",
+      "archive_sha256": "d32470e6f5eaa54854a974d38f44a7cfa1e98d1d0e45716bfaaab11b81bdc0d0",
+      "image": "openwrt-f50pro-25.12.6-base-rootfs.ext4",
+      "image_sha256": "d75ac5a2d1175dcbd49fab5ed1cdc95bce325751fba304af1027ef167e6ef401"
+    },
+    "framework": {
+      "project": "kanoqwq/u30pro_openwrt",
+      "commit": "fac292048c547e1338e58d35e5885ee94eb52ee4",
+      "scope": "Source comparison and notice reference, not a claimed build revision",
+      "license": "MIT",
+      "attribution": "Copyright (c) 2026 dikeckaan",
+      "notices": [
+        "LICENSES/MIT-dikeckaan.txt"
+      ]
+    },
+    "native": {
+      "project": "33333s/U30pro-openwrt",
+      "commit": "df3b44fce648105aa785204571f8ad6317a95959",
+      "scope": "As recorded by the framework in devices/u30pro/reference.json and adaptations.json",
+      "license": "MIT",
+      "attribution": "Copyright (c) 2026 33333s",
+      "notices": [
+        "LICENSES/MIT-33333s.txt"
+      ]
+    },
+    "mitnc": {
+      "project": "F50 Pro Source contributors",
+      "scope": "Only original additions the contributors have rights to license",
+      "license": "LicenseRef-MITNC-1.0",
+      "attribution": "Copyright (c) 2026 F50 Pro Source contributors",
+      "notices": [
+        "LICENSES/LicenseRef-MITNC-1.0.txt"
+      ],
+      "template": "https://github.com/the-shop/mitnc/blob/8dea197056e82416279401cd7223d6ff8ad0f198/versions/MITNC-1.0/LICENSE",
+      "template_sha256": "2090f6c6012b88de074e5c60de0a0fcd54bccae4b6250be747ebe0e90c9dfb71"
+    }
+  },
+  "files": {
+    ".gitignore": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "2f2520e9a3d184bc8d6b0f898a2c7481c5577839d99318a28e0f6ea877070560"
+    },
+    "AGENTS.md": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "7fd1c9f33d3f7ccdb772de5358bdab4bf161bd9b534edaa312c7a26d6a3c4c82"
+    },
+    "LICENSE": {
+      "scope": "license or required notice, no relicensing of legal text",
+      "sources": [
+        "kit"
+      ],
+      "sha256": "ffcca38841adb694b6f380647e15f17c446a4d1656fed51a1e2041d064c94cc8"
+    },
+    "LICENSES/LicenseRef-MITNC-1.0.txt": {
+      "scope": "license or required notice, no relicensing of legal text",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "a49286ea9fe886de7681c6a58ea3b84e50855db2addc4020a7fd31a2875eb33c"
+    },
+    "LICENSES/MIT-33333s.txt": {
+      "scope": "license or required notice, no relicensing of legal text",
+      "sources": [
+        "native"
+      ],
+      "sha256": "6d4e95be929ed48e42560e2e41218b6b663726da84725e43f637043ae70f729d"
+    },
+    "LICENSES/MIT-dikeckaan.txt": {
+      "scope": "license or required notice, no relicensing of legal text",
+      "sources": [
+        "framework"
+      ],
+      "sha256": "27f276ceb52f141a9632e0ca13841f829e2a5342b6e6133dd3833358cda84fd7"
+    },
+    "NOTICE": {
+      "scope": "license or required notice, no relicensing of legal text",
+      "sources": [
+        "kit"
+      ],
+      "sha256": "84735b7a0d054b0badb90b388004e93e7bf1b2f0fa395eb8a17fa741aad75e84"
+    },
+    "PROVENANCE.json": {
+      "scope": "project inventory; self-hash omitted",
+      "sources": [
+        "mitnc"
+      ]
+    },
+    "README.md": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "692ae7d1f036256debd1dd05506c37a19f2be9af7543d6594f26e9ac340d41cb"
+    },
+    "THIRD_PARTY_NOTICES.md": {
+      "scope": "local explanations and verbatim upstream notice",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "09f451262a0f5ed70a58b37072ae2c5004ecda3c99582b2db6e3343999f2015b"
+    },
+    "artwork/signal.svg": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "3628840c70e5578488a1a160c881a9c50b601acf6407ee73f60a92c6586c6dc2"
+    },
+    "firmware/etc/f50pro-local/apply-companion.sh": {
+      "scope": "project additions with upstream UI fragments",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "39df14265271f9440a06181bea16476ab17fa34846c3029f38d397a615d5e358",
+      "fragment": "LuCI page and theme template matches and replacement fragments"
+    },
+    "firmware/etc/f50pro-local/apply.sh": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "7916e16b0da72e297d1ab6dbb82c5e9e0c975d091154d137312c384b07bfad09"
+    },
+    "firmware/etc/f50pro-local/files/etc/hotplug.d/iface/97-f50pro-data-mode": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "82217b47d6a7e705f61cc83e7d036e7e5ddaa03ee1679af0c38cc8541ac9acd7",
+      "image_path": "/openwrt/etc/hotplug.d/iface/97-f50pro-data-mode",
+      "base_sha256": "4c231cc89380d7fe75a46ee36f326fc41ac60643f429b2a4a549791f002ae3f1",
+      "component": "keys-led",
+      "component_version": "1.2.21-hardened",
+      "changes": "处理双出口切换和 IPv6 热备。",
+      "ordered_equal_lines": 85,
+      "addon_path": "/addons/packs/keys-led/files/etc/hotplug.d/iface/97-f50pro-data-mode"
+    },
+    "firmware/etc/f50pro-local/files/etc/init.d/f50pro-cell-guard": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "8a0ffc1ead2e59f14b47d244a71dc2cf84c3e15b492f1d60d5dc4556dae5f187"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-camera": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "339abbc8f2a9aa887f3c9c609d7682b72f904351d98e7ad32172074394b51c88"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-card-profile": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "4e55f766423228db91a33a4decf2f70388ac3551d3723412e3df5c39ad068cd5"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-cell-guard": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "4b788e4eb06f82ce393dd352244344611a9a3e55c4a30020dfab2117283d575b"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-homecheck": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "c8f5abab792fb9087b85f7d87ba156179e575a227bf4de1394fe8b021faf0702"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-netcheck": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "887786765af0d476e579d71372d80d44c85c1e765c5c44a474fba41c34034ef4"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-oc-bypass-sync": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "84713b7ea2facbd4a6c8ec67a1227f9c32f5c906368808a755009bb815ee2f6c"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-plan-rollover": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "6822a2b88c66a51256d4b3d4cb3a56db54bec0728d32e6883d87579eb86dbfee"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-security-sync": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "427a470ecf63874a12710ef3568ad56b0d45e404f28518b547311e1c6ea3a817"
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/mu300-data-sim": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "3015cf86f81a249a8108ae88f01be97eb82cce5973b773f8995bd3bc756c6eb2",
+      "image_path": "/openwrt/opt/mu300/bin/mu300-data-sim",
+      "base_sha256": "8752a88734ff5421389f468d7ef6cf1813885cd89bc1b57e4023537a31cb8105",
+      "component": "cellular-core",
+      "component_version": "1.0.20-hardened",
+      "changes": "补充切换检查和 WAN 恢复。",
+      "ordered_equal_lines": 225,
+      "addon_path": "/addons/packs/cellular-core/files/opt/mu300/bin/mu300-data-sim",
+      "comparison_path": "rootfs/overlay/opt/mu300/bin/mu300-data-sim",
+      "comparison_sha256": "176e027079d8d084f18d11c882ab4639c84f35537504a625d6061620cfb69bee",
+      "comparison_equal_lines": 163
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/mu300-physical-sim": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "cfb07c6e55d77074e3f3f13df858b4f98349bfbb794d2b8c63a9b81df777cd78",
+      "image_path": "/openwrt/opt/mu300/bin/mu300-physical-sim",
+      "base_sha256": "d4c6058191a37bc41e8b78cf7ea69b34389d900aa4700629d0a5c6cc9d76db9c",
+      "component": "cellular-core",
+      "component_version": "1.0.20-hardened",
+      "changes": "增加卡名、映射核对、账本事务与回退。",
+      "ordered_equal_lines": 806,
+      "addon_path": "/addons/packs/cellular-core/files/opt/mu300/bin/mu300-physical-sim",
+      "comparison_path": "rootfs/overlay/opt/mu300/bin/mu300-physical-sim",
+      "comparison_sha256": "6e9b6142f94a550d830b66b68a742c1a188f1d1427231975231e21ed686deb9b",
+      "comparison_equal_lines": 277
+    },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/mu300-sms": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "439ef9270a8d89028900c82c641e5bfa22fffc9cca67ef43b7d402aeda700768",
+      "image_path": "/openwrt/opt/mu300/bin/mu300-sms",
+      "base_sha256": "9fe2fd40fe2965f29abdbe778840ae6e7ffd10c54095ded6e1a25461e5205c8c",
+      "component": "cellular-core",
+      "component_version": "1.0.20-hardened",
+      "changes": "恢复短信使用的卡槽状态。",
+      "ordered_equal_lines": 1247,
+      "addon_path": "/addons/packs/cellular-core/files/opt/mu300/bin/mu300-sms",
+      "comparison_path": "rootfs/overlay/opt/mu300/bin/mu300-sms",
+      "comparison_sha256": "48c9ba5a273163b578a7ce7b1ef839ec30fddfa612bc52559a3a2217eec89baf",
+      "comparison_equal_lines": 976
+    },
+    "firmware/etc/f50pro-local/files/usr/libexec/f50pro-key-dispatch.sh": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "3d47d2c0ce94abfd8afb05f986df818c6456360410520f00e87b2fed3e30c04b",
+      "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
+      "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
+      "component": "keys-led",
+      "component_version": "1.2.21-hardened",
+      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护。",
+      "ordered_equal_lines": 3839,
+      "addon_path": "/addons/packs/keys-led/files/usr/libexec/f50pro-key-dispatch.sh"
+    },
+    "firmware/etc/f50pro-local/files/usr/libexec/rpcd/f50app": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "0b317df0d2839cb91a556265ed216f9e518ee800b5a84e7f2cd29ce1d18840a7"
+    },
+    "firmware/etc/f50pro-local/files/usr/libexec/rpcd/mu300dash": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "b361eb6db5181a9899f7d36e8970260ebb1602f3726ac38044d847e94199babe",
+      "image_path": "/openwrt/usr/libexec/rpcd/mu300dash",
+      "base_sha256": "39e454437b6776ece255c2b2405021afb65dbc15006dce06e4467fda26102252",
+      "component": "cellular-ui",
+      "component_version": "1.1.19-hardened",
+      "changes": "共享账本归属、互斥控制和部分更新反馈。",
+      "ordered_equal_lines": 748,
+      "addon_path": "/addons/packs/cellular-ui/files/usr/libexec/rpcd/mu300dash",
+      "comparison_path": "openwrt/luci-app-mu300/root/usr/libexec/rpcd/mu300dash",
+      "comparison_sha256": "3bca361bf56d4e5b7ab023fa76e522c3a677f81df96d486c1ef69929ded28e6b",
+      "comparison_equal_lines": 524
+    },
+    "firmware/etc/f50pro-local/files/usr/libexec/unisoc-modem/cpu-thermal.uc": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "d7a065360791af044ddb086de24c17858954909fe94afdd7aa15e294b249c3af",
+      "image_path": "/openwrt/usr/libexec/unisoc-modem/cpu-thermal.uc",
+      "base_sha256": "e8b01248ecf61b8385a6218b77ec2d2d0c13fb755b3b40af7f3d220ade89e0aa",
+      "component": "cpu-perf",
+      "component_version": "1.0.1-hardened",
+      "changes": "过滤无效温区并保留有效数值。",
+      "ordered_equal_lines": 74,
+      "addon_path": "/addons/packs/cpu-perf/files/usr/libexec/unisoc-modem/cpu-thermal.uc",
+      "comparison_path": "openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/cpu-thermal.uc",
+      "comparison_sha256": "6a5bfe36a4442a90218619719efa2094e2ce05df055228940de78895a6af7e25",
+      "comparison_equal_lines": 70
+    },
+    "firmware/etc/f50pro-local/files/usr/libexec/unisoc-modem/roaming": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "e2ade2d05bad38536625de1f9c9dac87126be38572e415f1a0417b597be2fb1e",
+      "image_path": "/openwrt/usr/libexec/unisoc-modem/roaming",
+      "base_sha256": "5b4009ca92ac0209c0cdb4cbd59bf467a07a6d8799c3e0e15fb393347ccfb107",
+      "component": "cellular-core",
+      "component_version": "1.0.20-hardened",
+      "changes": "联动每卡漫游档案。",
+      "ordered_equal_lines": 29,
+      "addon_path": "/addons/packs/cellular-core/files/usr/libexec/unisoc-modem/roaming",
+      "comparison_path": "openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/roaming",
+      "comparison_sha256": "5b4009ca92ac0209c0cdb4cbd59bf467a07a6d8799c3e0e15fb393347ccfb107",
+      "comparison_equal_lines": 29
+    },
+    "firmware/etc/f50pro-local/files/usr/libexec/unisoc-modem/traffic-core.uc": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "b2340e03d2aaea278a4fbf3d46fc4e3edcb279a119162409ad908b399783f649",
+      "image_path": "/openwrt/usr/libexec/unisoc-modem/traffic-core.uc",
+      "base_sha256": "ec14e019fd40b5707d46151fb2155b9a9bed2dc991eb82795c88c4b51bd1e3c7",
+      "component": "traffic-stats",
+      "component_version": "1.0.3-hardened",
+      "changes": "调整默认超限行为。",
+      "ordered_equal_lines": 196,
+      "addon_path": "/addons/packs/traffic-stats/files/usr/libexec/unisoc-modem/traffic-core.uc",
+      "comparison_path": "openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/traffic-core.uc",
+      "comparison_sha256": "c46c835a91cb407157f9712ea925fdb73e94eed08367720b287664bb18c25aff",
+      "comparison_equal_lines": 140
+    },
+    "firmware/etc/f50pro-local/files/usr/sbin/f50pro-leds": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "03b4fa344f18fd9f3e1f33a425a65c8d5c26d24381335739f9547c5c585dd919",
+      "image_path": "/openwrt/usr/sbin/f50pro-leds",
+      "base_sha256": "e77276dde00cca054192b273068ca902fccb3b704da566770f2e2f178b5e3ff4",
+      "component": "keys-led",
+      "component_version": "1.2.21-hardened",
+      "changes": "依实际默认出口选择状态显示。",
+      "ordered_equal_lines": 436,
+      "addon_path": "/addons/packs/keys-led/files/usr/sbin/f50pro-leds",
+      "related_framework": "Also retain framework notice as a precaution. No exact file ancestry asserted."
+    },
+    "firmware/etc/f50pro-local/files/usr/sbin/u30pro-usb": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "native",
+        "mitnc"
+      ],
+      "sha256": "79305ef1a1a705fa8fa516a36fb4e69e05fbce113aa0a4d0a7f2d711949308f1",
+      "image_path": "/openwrt/usr/sbin/u30pro-usb",
+      "base_sha256": "0a59c1fcc65555bd3fda5657847216e9e8d4392f445c05cfb7b4b12f4238ce79",
+      "component": "rootfs",
+      "component_version": "25.12.6",
+      "changes": "采用通用产品描述和驱动分配的地址。",
+      "ordered_equal_lines": 111,
+      "comparison_path": "devices/u30pro/native/ui/native-control/overlay/usr/sbin/u30pro-usb",
+      "comparison_sha256": "d13e11b2dfa3bb88b525aa1857f2a2c99382610ac8e4579fea64f052a3237074",
+      "comparison_equal_lines": 99
+    },
+    "firmware/etc/f50pro-local/files/usr/share/luci/menu.d/zz-f50-companion.json": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "1fda17fd368461a2b6c9f7ba66d6af60b51283c3fde42478b96d1dbf41f89c78"
+    },
+    "firmware/etc/f50pro-local/files/usr/share/rpcd/acl.d/f50app.json": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "05f319680141591f7697457e7dc55b62cf4ffd7af43f2246b33dbb1dd6335f67"
+    },
+    "firmware/etc/f50pro-local/files/usr/share/rpcd/acl.d/luci-app-f50pro-companion.json": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "308f33871e18c1cfdca64009f7cc13f1eb78c00c43b38ee165e5054083895283"
+    },
+    "firmware/etc/f50pro-local/files/usr/share/ucode/mu300/dash.uc": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "7e49f08ee6c6ab87207aa37ce99757890e272e74be7356388cb97d167503dff5",
+      "image_path": "/openwrt/usr/share/ucode/mu300/dash.uc",
+      "base_sha256": "8b82a273d04b43845925153acf9a2879caf22262083d5bb32e6b6f9bfd251ce2",
+      "component": "cellular-ui",
+      "component_version": "1.1.19-hardened",
+      "changes": "过滤无效温区。",
+      "ordered_equal_lines": 326,
+      "addon_path": "/addons/packs/cellular-ui/files/usr/share/ucode/mu300/dash.uc",
+      "comparison_path": "openwrt/luci-app-mu300/root/usr/share/ucode/mu300/dash.uc",
+      "comparison_sha256": "3503cbfb1e511718adbf5fb0f9ee32e5309cad998c276f7e0decb49bf15aeca4",
+      "comparison_equal_lines": 287,
+      "kit_patch_reference": "assets/openwrt-patch/dash.uc",
+      "kit_patch_sha256": "cb05e97c6f9dc0ba8d552dc8977ab4cdcbe454ff2d57cceb207af0cef5e0d2ac"
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/f50app/icon-180.png": {
+      "scope": "generated project artwork",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "1020d494e5d9a638f12b8b7f7e1172b386173dcf86479ac4a232c85311e2f3d1",
+      "derived_from": "artwork/signal.svg",
+      "renderer": "rsvg-convert 2.63.4"
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/f50app/icon-192.png": {
+      "scope": "generated project artwork",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "f4d23d8f3d5eac60dd285bd1daea4e84dbbd24635637f7d0e5c581be9a7dfbe0",
+      "derived_from": "artwork/signal.svg",
+      "renderer": "rsvg-convert 2.63.4"
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/f50app/icon-512.png": {
+      "scope": "generated project artwork",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "517ad1e1d5ccd9635ce6a325ff61fed68cd98966c5f05da1e7a405b99b76937d",
+      "derived_from": "artwork/signal.svg",
+      "renderer": "rsvg-convert 2.63.4"
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/f50app/manifest.json": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "9df7df2adf7d64ee1c407c7b34cf1b7a6779ec9da9ed0891f1be5dc8e5905014"
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/f50app/mode-toggle.js": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "4c49760859667d05a34fab98ba7ded9948cb84c5ed31fdc5c8cf390a8d31dd58"
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/resources/mu300/sim-core.js": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "mitnc"
+      ],
+      "sha256": "2c89c28d42d6cf957f66a618df1d296d9dafab0b793d22e0325ca9f7017ef743",
+      "image_path": "/openwrt/www/luci-static/resources/mu300/sim-core.js",
+      "base_sha256": "1f6574e69c77d088fafdf52ce8180797e5bf5616a92ed0099881b97952274b19",
+      "component": "cellular-ui",
+      "component_version": "1.1.19-hardened",
+      "changes": "自定义别名与物理位置名称。",
+      "ordered_equal_lines": 652,
+      "addon_path": "/addons/packs/cellular-ui/files/www/luci-static/resources/mu300/sim-core.js",
+      "related_framework": "Also retain framework notice as a precaution. No exact file ancestry asserted."
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/resources/view/mu300/locks.js": {
+      "scope": "modified image source",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "d7b832d11ad05758395b1d22ee8ed6165f24f8404f30bfdc5c16d4e82bad7caa",
+      "image_path": "/openwrt/www/luci-static/resources/view/mu300/locks.js",
+      "base_sha256": "0147410d485db06c237a875ff77244402737aa03d4c1f4d2560a502ff7ee6703",
+      "component": "cellular-ui",
+      "component_version": "1.1.19-hardened",
+      "changes": "加入锁定与恢复自动的操作说明。",
+      "ordered_equal_lines": 726,
+      "addon_path": "/addons/packs/cellular-ui/files/www/luci-static/resources/view/mu300/locks.js",
+      "comparison_path": "openwrt/luci-app-mu300/htdocs/luci-static/resources/view/mu300/locks.js",
+      "comparison_sha256": "99b6ab15017d89123c8f9a29b05fc51137402eaa8bc607e957387b7192f63e26",
+      "comparison_equal_lines": 555
+    },
+    "firmware/etc/f50pro-local/files/www/luci-static/resources/view/mu300/simple.js": {
+      "scope": "project additions with upstream UI fragments",
+      "sources": [
+        "kit",
+        "framework",
+        "mitnc"
+      ],
+      "sha256": "27c16efb6372f38e54992bbf49d478b36fbce8f49ae169fac2fee0ff3e024579",
+      "fragment": "theme-f50v3 2.2.45 header.ut, three theme selector SVGs"
+    },
+    "firmware/tests/run-all.sh": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "513802f2a423bb088f5727c40bff56b07a7f4fc2458f14c240afee22b3cbe161"
+    },
+    "firmware/tests/test-backend.js": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "01eb46ca0ca3ace66e898a918666ab14a8521cdb0162ffbdbce4aa5dfaa2893f"
+    },
+    "firmware/tests/test-dns.sh": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "c3a7889b15443791429df0405cbc718c92d10f755f92dadc88fe6efd1f451d14"
+    },
+    "firmware/tests/test-notices.py": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "4df6b58a3f002baebba4ca091478dc7606b64f3640a7798b22b037903843e32c"
+    },
+    "firmware/tests/test-plan-rollover.js": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "035100ee4bc06e16aacfb839a80ffbf111f4175b0f7bccea9f3e8a4a0fb1a930"
+    },
+    "firmware/tests/test-security-hardening.sh": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "02c579d8f22ae58d10eecbb009ff98664a0c1783ffdc5b56e3c3ec2d421dcc0d"
+    },
+    "firmware/tests/test-simple-ui.js": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "1349990672e0e48719d2b82f40e286e0c7d792583ef7c5699ed0f2f2b54ae597"
+    },
+    "firmware/tests/test-site-defaults.py": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "4fdc2ad73a7c53ae22a73a48ca7d8e48471ea64238635c8c1ce09e517492e6a5"
+    },
+    "firmware/tests/test-wififirst-ipv6.sh": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "e55f5c74e28ea36030ba0db4e905b2925e259c9527a2e9f0c02a464521353294"
+    },
+    "firmware/tests/ucode-sim.js": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "80c80daab8788cb6308bf383a7ad80f9cae2ab3bc7b722484ce41baa695b125c"
+    }
+  }
+}

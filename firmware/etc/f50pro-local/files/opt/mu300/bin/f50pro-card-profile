@@ -1,0 +1,302 @@
+#!/usr/bin/ucode
+// MU3356 board 6. Ledger ownership comes only from committed slot_cards.
+// Hardware observation is the destination, never the label of an old ledger.
+'use strict';
+import * as fs from 'fs';
+import * as uci from 'uci';
+const BASE = '/etc/unisoc-modem/cards';
+const POOLS = BASE + '/pools';
+const META = BASE + '/meta.json';
+const TX = BASE + '/switch-journal.json';
+// Boot-local ownership of a verified stop. Keep it across reverse-mux calls,
+// including when the ledger commit succeeded but restarting traffic failed.
+const PAUSED = '/run/f50pro-card-profile.stopped';
+const STOPPED = 'traffic-stopped-v1';
+const TRAFFIC = '/etc/unisoc-modem/traffic';
+const RAM = '/run/unisoc-modem-traffic';
+const LOCKS = '/etc/unisoc-modem/lock-state.d';
+const SLOTS = ['0','1'];
+const cmd = ARGV[0] || 'status';
+let slot = ARGV[1] ?? '';
+function check(ok, reason) { if (!ok) die(reason); }
+function path(base, s) { return base + (s == '1' ? '/sim1' : ''); }
+function dbfile(s) { return path(TRAFFIC,s) + '/state.json'; }
+function poolfile(p) { return POOLS + '/' + p + '.json'; }
+function valid(s,c) { return index(s == '0' ? ['2','3'] : ['1','4'], c) >= 0; }
+function read(p) {
+    let v = json(fs.readfile(p) || 'null');
+    check(type(v) == 'object', 'invalid file: ' + p);
+    return v;
+}
+function ledger(p) {
+    let v = read(p);
+    if (!exists(v,"revision")) v.revision=0;
+    check(v.version == 1 && type(v.config)=='object' && type(v.days)=='object' &&
+          type(v.months)=='object' && type(v.revision)=='int', 'invalid ledger: '+p);
+    return v;
+}
+function clone(x) { return json(sprintf('%J',x)); }
+function atomic(p,str) {
+    let tmp = p + '.profile-new';
+    check(fs.writefile(tmp,str)==length(str) && fs.chmod(tmp,384) && fs.rename(tmp,p), 'cannot write '+p);
+}
+function write(p,x) { atomic(p,sprintf('%J\n',x)); }
+function clear_runtime(s) {
+    for (let name in ['state.json','view.json']) {
+        let p = path(RAM,s)+'/'+name;
+        if (fs.stat(p)) check(fs.unlink(p),'stale traffic cache');
+    }
+}
+function run(c) {
+    let p=fs.popen(c,'r');
+    if (!p) return null;
+    let out=p.read('all') || '';
+    return p.close()==0 ? out : null;
+}
+function observed() {
+    let v=json(run('/opt/mu300/bin/mu300-physical-sim status 2>/dev/null') || '{}');
+    let m={};
+    for (let s in SLOTS) {
+        let card=''+v.logical_cards?.[int(s)];
+        check(valid(s,card),'unconfirmed card mapping');
+        m[s]=card;
+    }
+    return m;
+}
+function active() {
+    let a=trim(fs.readfile('/run/mu300-data-sim-actual') || '');
+    if (index(SLOTS,a)<0) a=uci.cursor().get('unisoc_modem','main','data_sim');
+    check(index(SLOTS,a)>=0,'unknown data slot');
+    return a;
+}
+function read_meta() {
+    let m=read(META);
+    check(type(m.roaming)=='object' && type(m.slot_cards)=='object','missing card profile');
+    for (let s in SLOTS) check(valid(s,m.slot_cards[s]),'invalid owner');
+    for (let c in ['1','2','3','4'])
+        check(m.pool_map[c]==(c=='1'||c=='2'?'builtin_pool':'card'+c),'unknown pool');
+    return m;
+}
+function pool_slot(m,s,a) {
+    return m.pool_map[m.slot_cards[s]]==m.pool_map[m.slot_cards[a]] ? a : s;
+}
+function running() { return trim(run('ubus -t 2 list unisoc.traffic 2>/dev/null') || '')=='unisoc.traffic'; }
+function wait_for(value) {
+    for(let n=0;n<50;n++) {
+        if (running()==value) {
+            if (value || !trim(run("pgrep -f '^(/usr/bin/)?ucode .*[/]unisoc-modem/traffic( |$)' 2>/dev/null") || '')) return true;
+        }
+        system('usleep 100000');
+    }
+    return false;
+}
+function flush() {
+    let r=json(run('ubus -t 5 call unisoc.traffic flush 2>/dev/null') || '{}');
+    check(r.ok,'traffic flush failed');
+}
+function ours() {
+    if (!fs.stat(PAUSED)) return false;
+    check(fs.readfile(PAUSED)==STOPPED,'invalid traffic recovery marker');
+    return true;
+}
+function matches(m, dest) {
+    for (let s in SLOTS) if (m.slot_cards[s]!=dest[s]) return false;
+    return true;
+}
+function resume() {
+    check(!fs.stat(TX),'ledger restore incomplete');
+    if (running()) return;
+    for (let n=0;n<2;n++) {
+        system('/etc/init.d/unisoc-traffic start >/dev/null 2>&1');
+        if (wait_for(true)) return;
+    }
+    die('traffic recovery failed');
+}
+function list_locks(dir) {
+    let out={};
+    for (let n in fs.lsdir(dir)||[]) {
+        let p=dir+'/'+n;
+        if (fs.stat(p)?.type!='file') continue;
+        check(match(n,/^[a-zA-Z0-9_.-]+$/),'invalid lock name');
+        let v=fs.readfile(p);
+        check(v!=null,'lock read failed');
+        out[n]=v;
+    }
+    return out;
+}
+function put_locks(dir,items) {
+    if (!fs.stat(dir)) check(fs.mkdir(dir,448),'lock directory');
+    for(let n,v in items) atomic(dir+'/'+n,v);
+    for(let n,v in list_locks(dir)) if (!exists(items,n)) check(fs.unlink(dir+'/'+n),'lock cleanup');
+}
+function apply_roaming(values) {
+    let cfg=uci.cursor(), changed=false;
+    for(let s,v in values) {
+        let key='allow_roaming'+s;
+        if(cfg.get('unisoc_modem','main',key)==v) continue;
+        if(v==null) check(cfg.delete('unisoc_modem','main',key),'roaming delete');
+        else check(cfg.set('unisoc_modem','main',key,v),'roaming set');
+        changed=true;
+    }
+    if(changed) check(cfg.commit('unisoc_modem'),'roaming commit');
+}
+function rollback(j) {
+    // Only this device's two ledgers, three pools and six lock directories are legal.
+    let allowed = [dbfile('0'),dbfile('1'),poolfile('builtin_pool'),poolfile('card3'),poolfile('card4')];
+    for(let p,v in j.before) check(index(allowed,p)>=0,'journal path');
+    for(let dir,files in j.locks) {
+        check(dir==LOCKS || dir==LOCKS+'/sim1' || index([BASE+'/locks/card1',BASE+'/locks/card2',BASE+'/locks/card3',BASE+'/locks/card4'],dir)>=0,'journal directory');
+        for(let n,v in files) check(match(n,/^[a-zA-Z0-9_.-]+$/) && n!='.' && n!='..','lock name');
+    }
+    for(let s,v in j.roaming) check(index(SLOTS,s)>=0,'roaming slot');
+    for(let p,x in j.before) write(p,x);
+    for(let dir,x in j.locks) put_locks(dir,x);
+    for(let s in SLOTS) clear_runtime(s);
+    apply_roaming(j.roaming);
+    write(META,j.meta);
+    check(fs.unlink(TX),'journal cleanup');
+}
+function transition(m, dest, a, syncslot) {
+    let cfg=uci.cursor(), next=clone(m);
+    let db={}, bypool={}, touched={}, changed={}, moves={}, roam={};
+    let j={meta:m,before:{},locks:{},roaming:{}};
+    // Read only after a successful flush. For a shared pool the active ledger wins.
+    for(let s in SLOTS) {
+        db[s]=ledger(dbfile(s));
+        let c=m.slot_cards[s], p=m.pool_map[c];
+        if(!exists(bypool,p)||s==a) bypool[p]=db[s];
+        if(c!=dest[s] || s==syncslot) {
+            touched[p]=true;
+            let v=cfg.get('unisoc_modem','main','allow_roaming'+s);
+            if(v=='0'||v=='1') next.roaming[c]=v;
+            if(c!=dest[s]) {
+                let q=m.pool_map[dest[s]];
+                touched[q]=true;
+                let from=path(LOCKS,s), old=BASE+'/locks/card'+c, to=BASE+'/locks/card'+dest[s];
+                j.locks[from]=list_locks(from);
+                j.locks[old]=list_locks(old);
+                moves[old]=j.locks[from]; moves[from]=list_locks(to);
+                j.roaming[s]=v; roam[s]=m.roaming[dest[s]]=='1'?'1':'0';
+                next.slot_cards[s]=dest[s];
+            }
+        }
+    }
+    let updates={};
+    for(let p in touched) {
+        let f=poolfile(p), old=ledger(f);
+        if(!exists(bypool,p)) bypool[p]=old;
+        else {
+            let v=clone(bypool[p]); v.last=null;
+            v.revision=1+(old.revision>v.revision?old.revision:v.revision);
+            j.before[f]=old; updates[f]=v;
+        }
+    }
+    for(let s in SLOTS) {
+        let p=m.pool_map[dest[s]], moved=m.slot_cards[s]!=dest[s];
+        if(!touched[p] || (!moved && pool_slot(m,s,a)==s)) continue;
+        let v=clone(bypool[p]);
+        v.last=moved?null:db[s].last;
+        v.revision=1+(db[s].revision>v.revision?db[s].revision:v.revision);
+        j.before[dbfile(s)]=db[s];updates[dbfile(s)]=v;changed[s]=true;
+    }
+    write(TX,j);
+    for(let f,v in updates) write(f,v);
+    for(let dir,v in moves) put_locks(dir,v);
+    for(let s in changed) clear_runtime(s);
+    apply_roaming(roam);
+    write(META,next);
+    check(fs.unlink(TX),'journal cleanup');
+}
+function status(m) {
+    let pools={};
+    for(let name in ['builtin_pool','card3','card4']){
+        let d=ledger(poolfile(name));
+        pools[name]={config:d.config,days:length(keys(d.days)),months:d.months,last_is_null:d.last==null,revision:d.revision??0};
+    }
+    let pending=!!fs.stat(TX), paused=!!fs.stat(PAUSED);
+    print(sprintf('%J\n',{ok:(pending||paused)?0:1,meta:m,pools:pools,ledger_pending:pending,traffic_pending:paused}));
+}
+function execute() {
+    if(cmd=='status') {status(read_meta());return;}
+    if(cmd=='init') die('one-time migration already completed');
+    let m=read_meta(), a=active();
+    if (cmd=='sync-current' && index(SLOTS,slot)>=0) a=slot;
+    if(cmd=='owner') {
+        check(index(SLOTS,slot)>=0 && !fs.stat(TX) && !fs.stat(PAUSED),'invalid owner request');
+        print(pool_slot(m,slot,a),'\n');return;
+    }
+    let reconcile=cmd=='reconcile' || cmd=='post-switch';
+    check(reconcile || cmd=='sync-slot' || cmd=='sync-current' || cmd=='pre-switch' || cmd=='check','invalid operation');
+    if(cmd=='pre-switch'||cmd=='check') {
+        if (fs.stat(TX) && cmd=='check') { read(TX);return; }
+        check(!fs.stat(TX),'pending ledger recovery');
+        if (cmd=='pre-switch') check(!ours(),'pending traffic recovery');
+        for (let s in SLOTS) ledger(dbfile(s));
+        // A damaged, unused destination pool must not block the reverse mux.
+        // transition() still validates every pool that it actually touches.
+        if(cmd=='check' && ours()) return;
+        for (let p in ['builtin_pool','card3','card4']) ledger(poolfile(p));
+        return;
+    }
+    if(!reconcile) check(index(SLOTS,slot)>=0,'invalid sync slot');
+    let dest=observed(), paused=ours();
+    let correcting=!!fs.stat(TX) || !matches(m,dest);
+    if(!correcting && !paused && reconcile) return;
+    check(reconcile || (!correcting && !paused),'card transition in progress');
+    let stop=correcting || pool_slot(m,'0','1')=='1';
+    let live=running(), stopped=paused, writing=false, failed=false;
+    if (!live && !reconcile) die('traffic daemon unavailable');
+    if (live) flush();
+    else if (!paused && fs.stat('/run/mu300-dual-radio-ready')) die('traffic service not ready');
+    try {
+        if (live && stop) {
+            let rc=system('/etc/init.d/unisoc-traffic stop >/dev/null 2>&1');
+            check(wait_for(false),'traffic stop failed');
+            stopped=true;
+            if (!paused) atomic(PAUSED,STOPPED);
+            check(rc==0,'traffic stop failed');
+        } else if (!live && paused) {
+            // Cancel a possible late procd respawn from the previous start attempt.
+            system('/etc/init.d/unisoc-traffic stop >/dev/null 2>&1');
+            check(wait_for(false),'traffic still stopping');
+        }
+        if(fs.stat(TX)) {rollback(read(TX));m=read_meta();}
+        let after=observed();
+        for(let s in SLOTS) check(dest[s]==after[s],'card changed during snapshot');
+        if (!reconcile || !matches(m,dest)) {
+            writing=true;
+            transition(m,dest,a,reconcile?'':slot);
+        }
+    } catch(e) {
+        failed=true;
+        // Never roll back an earlier transaction if quiescing its writer failed.
+        if(writing && fs.stat(TX)) {
+            try {rollback(read(TX));}
+            catch(undo){ die('ledger restore incomplete; traffic recovery deferred'); }
+        }
+    }
+    check(!fs.stat(TX),'ledger restore incomplete; traffic recovery deferred');
+    if (stopped) {
+        // A successful rollback may leave the old ledger on the new mux.
+        // Wait for the caller's reverse route before letting traffic touch it.
+        check(matches(read_meta(),observed()),'ledger route mismatch; traffic recovery deferred');
+        for (let s in SLOTS) ledger(dbfile(s));
+        resume();
+        if (fs.stat(PAUSED)) check(fs.unlink(PAUSED),'traffic recovery marker cleanup');
+    }
+    if (failed) die('profile update failed');
+}
+if (getenv('F50PRO_CARD_PROFILE_LOCKED')!='1' && cmd!='status') {
+    let args='';
+    for(let arg in ARGV) {
+        if (!match(arg,/^[a-z0-9-]+$/)) exit(2);
+        args+=' '+arg;
+    }
+    let p=fs.popen('F50PRO_CARD_PROFILE_LOCKED=1 flock -w 15 /run/f50pro-card-profile.lock /opt/mu300/bin/f50pro-card-profile'+args,'r');
+    if(!p)exit(1);
+    let out=p.read('all')||'';
+    let rc=p.close();
+    if(length(out))print(out);
+    exit(rc==null||rc<0?1:rc);
+}
+execute();

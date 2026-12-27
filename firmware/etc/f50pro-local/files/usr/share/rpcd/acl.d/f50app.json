@@ -1,0 +1,15 @@
+{
+  "f50app": {
+    "description": "F50 Mac 原生伴侣账号（最小权限）：仅汇总读取、切卡、出口切换、服务开关与独立网络/摄像头体检",
+    "read": {
+      "ubus": {
+        "f50app": [ "summary", "switch_status" ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "f50app": [ "switch_card", "route_mode", "service", "netcheck", "cameracheck" ]
+      }
+    }
+  }
+}

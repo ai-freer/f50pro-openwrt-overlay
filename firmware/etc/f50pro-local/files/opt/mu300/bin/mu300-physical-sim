@@ -1,0 +1,847 @@
+#!/bin/sh
+# Physical board cards above the existing TWO logical SIM stacks. Stock B15
+# powers down the affected stack, changes its mux, waits 5 s, then powers up.
+set -eu
+# Keep a private eUICC logical channel on the same physical card for the job.
+case ${1:-} in status|validate) ;; *)
+    if [ "${UNISOC_EUICC_GUARDED:-0}" != 1 ]; then
+        [ ! -x "${MU300_EUICC_TOOL:-/usr/libexec/unisoc-modem/euicc}" ] || exec "${MU300_EUICC_TOOL:-/usr/libexec/unisoc-modem/euicc}" --guard /bin/sh "$0" "$@"
+    fi
+    ;;
+esac
+export PATH="$PATH:/opt/mu300/bin:/opt/mu300/busybox-bin:/usr/sbin:/sbin"
+BIN=${MU300_BIN:-/opt/mu300/bin}
+DASH=${MU300_DASH_BIN:-/usr/libexec/unisoc-modem}
+model=$("$BIN/mu300-device")
+case $model in
+    v50)
+        . "${MU300_V50_CARD_LIB:-/opt/mu300/lib/v50-card.sh}"
+        card_board_id() { v50_board_id; }
+        card_map() { v50_card_map "$@"; }
+        cards() { v50_cards "$@"; }
+        active_card() { v50_active_card "$@"; }
+        R=${MU300_V50_RUN:-/run}; HW=${MU300_V50_MUX:-/sys/bus/platform/devices/sim_gpio_ctl}
+        ;;
+    u30pro)
+        if [ "$(cat "${MU300_SYSROOT:-}/etc/mu300/model" 2>/dev/null)" = f50pro ]; then
+            model=f50pro
+            . "${MU300_F50PRO_CARD_LIB:-/opt/mu300/lib/f50pro-card.sh}"
+            card_board_id() { f50pro_board_id; }
+            card_map() { f50pro_card_map "$@"; }
+            cards() { f50pro_cards "$@"; }
+            active_card() { f50pro_active_card "$board" "$@"; }
+        else
+            . "${MU300_U30PRO_CARD_LIB:-/opt/mu300/lib/u30pro-card.sh}"
+            card_board_id() { u30pro_board_id; }
+            card_map() { u30pro_card_map "$@"; }
+            cards() { u30pro_cards "$@"; }
+            active_card() { u30pro_active_card "$@"; }
+        fi
+        R=${MU300_U30PRO_RUN:-/run}; HW=${MU300_U30PRO_MUX:-/sys/bus/platform/devices/sim_gpio_ctl}
+        ;;
+    *) [ "${1:-}" != status ] || { echo '{"ok":1,"supported":false}'; exit 0; }; echo physical_card_unsupported >&2; exit 1 ;;
+esac
+SELF=$BIN/mu300-$model-sim
+[ "$model" != f50pro ] || SELF=$BIN/mu300-u30pro-sim
+cfg() { uci -q get "unisoc_modem.main.$1" 2>/dev/null || true; }
+fail() { echo "$1" >&2; exit 1; }
+gate_clock_cs() {
+    read -r _up _ < /proc/uptime
+    _frac=${_up#*.}
+    echo $(( ${_up%.*} * 100 + 1$_frac - 100 ))
+}
+gate_owner_alive() {
+    local p=${1:-}
+    case "$p" in ''|*[!0-9]*) return 1;; esac
+    kill -0 "$p" 2>/dev/null || return 1
+    if [ -r "/proc/$p/stat" ]; then
+        awk '{exit ($3=="Z"?1:0)}' "/proc/$p/stat" 2>/dev/null || return 1
+    fi
+    return 0
+}
+acquire_sim_gate() {
+    local gate=$1 empty_since= now owner
+    while ! mkdir "$gate" 2>/dev/null; do
+        owner=$(cat "$gate/pid" 2>/dev/null || true)
+        if [ -n "$owner" ]; then
+            empty_since=
+            if ! gate_owner_alive "$owner"; then
+                rm -f "$gate/pid"
+                rmdir "$gate" 2>/dev/null || return 1
+                continue
+            fi
+            return 1
+        elif [ -d "$gate" ]; then
+            now=$(gate_clock_cs)
+            if [ -z "$empty_since" ]; then
+                empty_since=$now
+            elif [ $((now - empty_since)) -ge 200 ]; then
+                rm -f "$gate/pid"
+                rmdir "$gate" 2>/dev/null || return 1
+                empty_since=
+                continue
+            fi
+            if [ -x /opt/mu300/bin/busybox ]; then
+                /opt/mu300/bin/busybox sleep 0.1 2>/dev/null || sleep 1
+            else
+                sleep 0.1 2>/dev/null || sleep 1
+            fi
+        else
+            empty_since=
+        fi
+    done
+    echo $$ > "$gate/pid" 2>/dev/null || { rmdir "$gate" 2>/dev/null || true; return 1; }
+}
+
+# Unified cross-entrypoint VoWiFi hardware protection guard (USIM/CSIM, IMS, active calls).
+# - Active voice call on the displaced slot is NEVER bypassable (exit 2 -> vowifi_call_in_progress).
+# - Running daemon whose live control socket is unreadable/malformed is FAIL-CLOSED and NEVER bypassable
+#   (exit 4 -> vowifi_status_unavailable), because active calls cannot be ruled out.
+# - Enabled/registered/connecting/probing slot without active call requires F50PRO_ALLOW_VOWIFI_DISRUPT=1
+#   (exit 3 -> vowifi_slot_protected).
+check_vowifi_slot_guard() {
+    local check_slot=$1
+    local allow=${F50PRO_ALLOW_VOWIFI_DISRUPT:-0}
+    local vw_run=${MU300_VOWIFI_RUN:-/run/f50pro-vowifi}
+    local vw_rc=0
+    ucode - "$check_slot" "$allow" "$vw_run" <<'EOF' || vw_rc=$?
+import * as fs from 'fs';
+import * as uci from 'uci';
+
+let slot = int(ARGV[0] ?? '-1');
+let allow = (ARGV[1] == '1');
+let vw_run = ARGV[2] || '/run/f50pro-vowifi';
+if (slot != 0 && slot != 1) exit(0);
+let skey = 'slot' + slot;
+
+function read_cmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let o = p.read('all') || '';
+	p.close();
+	return o;
+}
+
+let c = uci.cursor();
+let cfg_main = (c.get('f50pro_vowifi', 'main', 'enabled') == '1');
+let cfg_slot = (c.get('f50pro_vowifi', skey, 'enabled') == '1');
+
+// Detect live f50pro-vowifi daemon PID via /proc NUL-delimited argv (never pgrep -f)
+function is_daemon_cmd(raw) {
+	if (!raw) return false;
+	let argv = split(raw, '\x00');
+	if (!length(argv) || !match(argv[0] || '', /(^|\/)f50pro-vowifi$/)) return false;
+	return index(argv, '--daemon') >= 0;
+}
+let daemon_pid = 0;
+let raw_pid = trim(fs.readfile(vw_run + '/daemon.pid') || '');
+if (match(raw_pid, /^[0-9]+$/)) {
+	let pid = int(raw_pid);
+	let cmdline = fs.readfile('/proc/' + pid + '/cmdline') || '';
+	if (vw_run != '/run/f50pro-vowifi' || is_daemon_cmd(cmdline)) {
+		if (pid > 0 && fs.stat('/proc/' + pid)) daemon_pid = pid;
+	}
+}
+if (daemon_pid <= 0 && vw_run == '/run/f50pro-vowifi') {
+	for (let ent in (fs.lsdir('/proc') || [])) {
+		if (!match(ent, /^[0-9]+$/)) continue;
+		if (is_daemon_cmd(fs.readfile('/proc/' + ent + '/cmdline') || '')) {
+			daemon_pid = int(ent);
+			break;
+		}
+	}
+}
+
+let in_call = false;
+let protected_slot = false;
+
+if (cfg_main && cfg_slot) protected_slot = true;
+
+if (daemon_pid > 0) {
+	// Authoritative live check: ONLY the daemon's live Unix control socket carries active calls + real-time slot state.
+	// If daemon is running and socket cannot be read or returns incomplete JSON (missing slots/calls), FAIL CLOSED
+	// even when F50PRO_ALLOW_VOWIFI_DISRUPT=1 so an active call can NEVER be bypassed!
+	let sock = vw_run + '/control.sock';
+	let live = null;
+	if (fs.stat(sock)) {
+		let raw = read_cmd("curl -sS --max-time 2 --unix-socket '" + replace(sock, /'/g, "'\\''") + "' 'http://localhost/api/status' 2>/dev/null");
+		if (raw) { try { live = json(raw); } catch (e) {} }
+	}
+	if (!live || type(live) != 'object' || int(live.pid || 0) != daemon_pid ||
+	    type(live.slots) != 'object' || !exists(live, 'calls') ||
+	    (live.calls != null && type(live.calls) != 'array')) {
+		exit(4);
+	}
+	let rt = live.slots[skey];
+	if (rt && type(rt) == 'object') {
+		let st = lc(rt.status || '');
+		if (rt.in_call || int(rt.active_calls || 0) > 0 || st == 'in_call' || st == 'calling' || st == 'ringing') {
+			in_call = true;
+		}
+		if (rt.enabled || rt.active || rt.registered || rt.connecting || rt.reconnecting ||
+		    st == 'registered' || st == 'connecting' || st == 'reconnecting' || st == 'probing_sim' || st == 'starting') {
+			protected_slot = true;
+		}
+	}
+	for (let call in (live.calls || [])) {
+		if (type(call) != 'object') continue;
+		if (call.slot != null && int(call.slot) != slot) continue;
+		let cst = lc(call.state || call.status || '');
+		if (cst == 'active' || cst == 'ringing' || cst == 'dialing' || cst == 'incoming' ||
+		    cst == 'outgoing' || cst == 'connected' || cst == 'early' || cst == 'proceeding' ||
+		    cst == 'trying' || cst == 'held' || cst == 'answered') {
+			in_call = true;
+		}
+	}
+}
+
+if (in_call) exit(2);
+if (protected_slot && !allow) exit(3);
+exit(0);
+EOF
+    case "$vw_rc" in
+        0) return 0 ;;
+        2) fail vowifi_call_in_progress ;;
+        3) fail vowifi_slot_protected ;;
+        4) fail vowifi_status_unavailable ;;
+        *) fail vowifi_status_unavailable ;;
+    esac
+}
+
+board=$(card_board_id) || {
+    if [ "${1:-}" = boot ] && { [ "$model" = u30pro ] || [ "$model" = f50pro ]; }; then
+        logger -t "mu300-$model-sim" 'Unknown hardware layout; leaving bootloader SIM routing unchanged'
+        exit 0
+    fi
+    [ "${1:-}" != status ] || { printf '{"ok":1,"supported":false,"error":"physical_board_unknown","model":"%s"}\n' "$model"; exit 0; }
+    fail physical_board_unknown
+}
+validate() { card_map "$board" "$1" >/dev/null || fail physical_card_unavailable; }
+hw_ready() {
+    if [ "$model" = f50pro ]; then
+        [ "$(cat "$HW/layout" 2>/dev/null)" = mu3356 ] || return 1
+    fi
+    [ -r "$HW/chip_select" ] && [ -r "$HW/psim_select" ] &&
+    case "$(cat "$HW/chip_select"):$(cat "$HW/psim_select")" in 0:0|0:1|1:0|1:1) true;; *) false;; esac
+}
+clear_stale_switch_incomplete() {
+    local marker="$R/mu300/${model}-switch-incomplete"
+    local gate="${MU300_SIM_MUTEX:-$R/unisoc-data-sim-switch}"
+    local native="${MU300_SIM_CONTROL_LOCK:-$R/mu300/sim-control.lock}"
+    [ -e "$marker" ] || return 0
+    [ ! -e "$R/mu300/${model}-route-pending-0" ] && [ ! -e "$R/mu300/${model}-route-pending-1" ] || return 0
+    hw_ready || return 0
+    mkdir -p "$(dirname "$native")"
+    (
+        exec 8>"$native"
+        flock -n 8 || exit 0
+        if [ -d "$gate" ]; then
+            local gp
+            gp=$(cat "$gate/pid" 2>/dev/null || true)
+            if [ -z "$gp" ] || gate_owner_alive "$gp"; then
+                exit 0
+            fi
+            rm -f "$gate/pid"
+            rmdir "$gate" 2>/dev/null || exit 0
+        fi
+        [ ! -e "$R/mu300/${model}-route-pending-0" ] && [ ! -e "$R/mu300/${model}-route-pending-1" ] || exit 0
+        rm -f "$marker"
+        logger -t "mu300-$model-sim" "Cleared stale ${model}-switch-incomplete after boot route reconciliation" 2>/dev/null || true
+    ) 2>/dev/null || true
+}
+case ${1:-} in
+status)
+    ready=false; chip=null; psim=null; actual=null; saved=null; extra=
+    if hw_ready; then
+        chip=$(cat "$HW/chip_select"); psim=$(cat "$HW/psim_select")
+        logical=$(cat "${MU300_DATA_SIM_ACTUAL:-$R/mu300-data-sim-actual}" 2>/dev/null || true)
+        actual=$(active_card "$logical" "$chip" "$psim") || actual=null
+        card_map "$board" "$actual" >/dev/null || actual=null
+        [ ! -e "$R/mu300-dual-radio-ready" ] || ready=true
+    fi
+    [ ! -e "$R/mu300/${model}-switch-incomplete" ] || ready=false
+    value=$(cfg "${model}_card")
+    if card_map "$board" "$value" >/dev/null; then saved=$value; fi
+    cards=$(cards "$board" | tr ' ' ',')
+    if [ "$model" = f50pro ] || [ "$model" = u30pro ] || [ "$model" = v50 ]; then
+        first=null; second=null
+        if hw_ready; then
+            first=$(active_card 0 "$chip" "$psim") || first=null
+            second=$(active_card 1 "$chip" "$psim") || second=null
+            card_map "$board" "$first" >/dev/null || first=null
+            card_map "$board" "$second" >/dev/null || second=null
+        fi
+        extra=",\"logical_cards\":[$first,$second]"
+        if [ "$model" = f50pro ]; then
+            aliases_json=$(ucode -e 'import * as uci from "uci"; let c = uci.cursor(); let a = {}; for (let k in ["1","2","3","4"]) { let v = c.get("unisoc_modem","main","f50pro_alias"+k); if (v != null && v != "") a[k] = v; } print(sprintf("%J", a));' 2>/dev/null || echo '{}')
+            extra="$extra,\"saved_routes\":[$(cfg f50pro_route0 | grep -x '[0-4]' || echo null),$(cfg f50pro_route1 | grep -x '[0-4]' || echo null)],\"aliases\":$aliases_json"
+        fi
+    fi
+    printf '{"ok":1,"supported":true,"ready":%s,"board_id":%s,"cards":[%s],"active_card":%s,"saved_card":%s,"chip_select":%s,"psim_select":%s,"model":"%s"%s}\n' \
+        "$ready" "$board" "$cards" "$actual" "$saved" "$chip" "$psim" "$model" "$extra"
+    exit 0;;
+validate) validate "${2:-}"; hw_ready || fail physical_mux_unavailable; exit 0;;
+boot)
+    target=$(cfg "${model}_card")
+    # MU3356 starts from this device's stock selector state. Only an explicit
+    # saved physical-card preference may change it; never select MU5358 defaults.
+    if [ "$model" = f50pro ]; then
+        first=$(cfg f50pro_route0); second=$(cfg f50pro_route1)
+        if [ -n "$first" ] && [ -n "$second" ]; then
+            case $(card_map "$board" "$first") in '0 '*) ;; *) fail physical_card_unavailable;; esac
+            case $(card_map "$board" "$second") in '1 '*) ;; *) fail physical_card_unavailable;; esac
+            hw_ready || fail physical_mux_unavailable
+            set -- --boot-pair "$first" "$second"
+        else
+        if [ -z "$target" ]; then
+            clear_stale_switch_incomplete
+            exit 0
+        fi
+        validate "$target"; hw_ready || fail physical_mux_unavailable
+        set -- --boot-route "$target"
+        fi
+    elif [ "$model" = u30pro ]; then
+        [ -n "$target" ] || target=$(u30pro_default_card "$board")
+        validate "$target"; hw_ready || fail physical_mux_unavailable
+        set -- --boot-all "$target"
+    else
+        if [ -z "$target" ]; then
+            clear_stale_switch_incomplete
+            exit 0
+        fi
+        validate "$target"; hw_ready || fail physical_mux_unavailable
+        set -- --boot-route "$target"
+    fi;;
+esac
+
+query() {
+    local dir=$R/mu300-at output
+    [ "$stack" != 1 ] || dir=$R/mu300-at4
+    [ -p "$dir/cmd" ] || return 1
+    output=$(MU300_SIM_CONTROL=1 MU300_AT_DAEMON_ONLY=1 MU300_AT_DIR=$dir \
+        "$BIN/mu300-at" -t "${2:-8}" "AT+SPACTCARD=$stack;${1#AT}") || return 1
+    printf '%s\n' "$output" | tr -d '\r'
+}
+ok() {
+    local output
+    output=$(query "$@") || return 1
+    printf '%s\n' "$output" | awk '
+        /^(ERROR|\+CME ERROR|\+CMS ERROR)(:|$)/ { bad=1 }
+        NF { last=$0 } END { exit (bad || last != "OK") }'
+}
+CARD_WAIT_REASON=""
+cpin_line() {
+    printf '%s\n' "$1" | sed -n 's/^[[:space:]]*\(+CPIN:[[:space:]]*[^[:space:]].*\)$/\1/p' | sed 's/[[:space:]]*$//' | sed -n '1p'
+}
+cpin_is_ready() {
+    case "$(cpin_line "$1")" in
+        '+CPIN: READY'|'+CPIN:READY') return 0 ;;
+        *) return 1 ;;
+    esac
+}
+wait_card() {
+    local n=0 answer cpin_val=""
+    CARD_WAIT_REASON=""
+    while [ "$n" -lt 8 ]; do
+        answer=$(query 'AT+CPIN?' 3) || { CARD_WAIT_REASON="sim_at_failed"; return 1; }
+        cpin_val=$(cpin_line "$answer")
+        if cpin_is_ready "$answer"; then
+            CARD_WAIT_REASON=""
+            return 0
+        fi
+        case "$cpin_val" in
+            *'SIM PIN'*|*'SIM PIN2'*)
+                CARD_WAIT_REASON="sim_pin_locked"
+                logger -t "mu300-$model-sim" "wait_card stack=$stack failed: $cpin_val" 2>/dev/null || true
+                return 1
+                ;;
+            *'SIM PUK'*|*'SIM PUK2'*)
+                CARD_WAIT_REASON="sim_puk_locked"
+                logger -t "mu300-$model-sim" "wait_card stack=$stack failed: $cpin_val" 2>/dev/null || true
+                return 1
+                ;;
+            *'NOT READY'*)
+                CARD_WAIT_REASON="sim_not_ready"
+                ;;
+            *)
+                CARD_WAIT_REASON="sim_not_ready"
+                ;;
+        esac
+        n=$((n+1)); [ "$n" -ge 8 ] || sleep 1
+    done
+    logger -t "mu300-$model-sim" "wait_card stack=$stack timed out (last=${cpin_val:-empty})" 2>/dev/null || true
+    return 1
+}
+
+# Only mobile-data, holding the existing RF mutex, may mutate a selector.
+invalidate_slot_caches() {
+    local stack="$1" cache_root cache state_dir identity replay reg
+    cache_root=${MU300_DASH_CACHE_ROOT:-/tmp/unisoc-modem}
+    cache=$cache_root
+    [ "$stack" != 1 ] || cache=$cache_root/sim1
+    rm -f "$cache/sig.json" "$cache/cell.json" "$cache/lock.json" "$cache/sim.json.partial"
+    state_dir=$(cfg state_dir); state_dir=${state_dir:-/etc/unisoc-modem/lock-state.d}
+    identity=${state_dir%/lock-state.d}/sim.json
+    replay=$R/unisoc-modem-lock-replay-done
+    if [ "$stack" = 1 ]; then
+        rm -f "${state_dir%/lock-state.d}/sim-slot1.json"
+        if [ "$(cfg data_sim)" = 1 ]; then
+            rm -f "$cache_root/sig.json" "$cache_root/cell.json" "$cache_root/lock.json" "$cache_root/sim.json.partial"
+        fi
+        identity=$state_dir/sim1/identity/sim.json
+        replay=$replay-sim1
+    fi
+    rm -f "$identity" "$replay" "$R/unisoc-apn-sim$stack.json"
+    reg=${MU300_REGISTRATION_DIR:-$R/mu300-registration}
+    rm -f "$reg/slot$stack.json" "$reg/slot$stack-nr.json" "$reg/sim$stack.json"
+}
+
+query_slot() {
+    local qstack=$1 cmd=$2 to=${3:-8} dir=$R/mu300-at output
+    [ "$qstack" != 1 ] || dir=$R/mu300-at4
+    [ -p "$dir/cmd" ] || return 1
+    output=$(MU300_SIM_CONTROL=1 MU300_AT_DAEMON_ONLY=1 MU300_AT_DIR=$dir \
+        "$BIN/mu300-at" -t "$to" "AT+SPACTCARD=$qstack;${cmd#AT}") || return 1
+    printf '%s\n' "$output" | tr -d '\r'
+}
+ok_slot() {
+    local output
+    output=$(query_slot "$@") || return 1
+    printf '%s\n' "$output" | awk '
+        /^(ERROR|\+CME ERROR|\+CMS ERROR)(:|$)/ { bad=1 }
+        NF { last=$0 } END { exit (bad || last != "OK") }'
+}
+
+# Never label the old ledger using a mux already changed by a failed attempt.
+# Only the parent commits both slots, after hardware readback, before lock replay.
+profile_op() {
+    [ "$model" = f50pro ] || return 0
+    /opt/mu300/bin/f50pro-card-profile "$1" >/dev/null || fail profile_update_failed
+}
+# Publish this BEFORE SFUN=2. A timeout can mean the hardware is already
+# powered, so retries must not treat sim_down as proof that a mux write is safe.
+mark_powering_up() {
+    local marker=$1
+    printf 'powering_up\n' > "$marker.new.$$" && mv -f "$marker.new.$$" "$marker" || return 1
+    return 0
+}
+route_pair_two() {
+    [ "$model" = f50pro ] || exit 2
+    local c0="${2:-}" c1="${3:-}"
+    validate "$c0"; validate "$c1"; hw_ready || fail physical_mux_unavailable
+    [ "$(readlink "$R/mu300-radio-on.owner" 2>/dev/null)" = "$PPID" ] || fail modem_busy
+    [ -e "$R/mu300-ril-handshake" ] || fail dual_boot_required
+    local m0 m1 s0 attr0 val0 s1 attr1 val1
+    m0=$(card_map "$board" "$c0"); set -- $m0; s0=$1; attr0=$2; val0=$3
+    m1=$(card_map "$board" "$c1"); set -- $m1; s1=$1; attr1=$2; val1=$3
+    [ "$s0" = 0 ] && [ "$s1" = 1 ] || exit 2
+
+    local old0="" old1="" pend0="$R/mu300/${model}-route-pending-0" pend1="$R/mu300/${model}-route-pending-1"
+    local pstate0="" pstate1="" chg0=0 chg1=0 st0="" st1=""
+    if [ "$attr0" != fixed ]; then
+        old0=$(cat "$HW/$attr0")
+        pstate0=$(cat "$pend0" 2>/dev/null || true)
+        if [ "$old0" != "$val0" ] || [ -e "$pend0" ]; then chg0=1; fi
+    fi
+    if [ "$attr1" != fixed ]; then
+        old1=$(cat "$HW/$attr1")
+        pstate1=$(cat "$pend1" 2>/dev/null || true)
+        if [ "$old1" != "$val1" ] || [ -e "$pend1" ]; then chg1=1; fi
+    fi
+    [ "$chg0" = 1 ] || [ "$chg1" = 1 ] || { profile_op reconcile; return 0; }
+
+    if [ "$chg0" = 1 ]; then
+        st0=$(query_slot 0 'AT+CFUN?' 4 | sed -n 's/^+CFUN: *\([0124]\)$/\1/p')
+        case "$st0" in 0|1|2|4) ;; *) fail sim_read_failed;; esac
+    fi
+    if [ "$chg1" = 1 ]; then
+        st1=$(query_slot 1 'AT+CFUN?' 4 | sed -n 's/^+CFUN: *\([0124]\)$/\1/p')
+        case "$st1" in 0|1|2|4) ;; *) fail sim_read_failed;; esac
+    fi
+
+    mkdir -p "$R/mu300"
+    printf '%s\n' "$$" > "$R/mu300/sim-sequence"
+    trap 'rm -f "$R/mu300/sim-sequence"' EXIT
+    trap 'exit 143' INT TERM
+
+    local epoch rest gen0="$R/mu300/${model}-generation0" gen1="$R/mu300/${model}-generation1"
+    read -r epoch rest < /proc/uptime
+    [ "$chg0" != 1 ] || { printf '%s:%s\n' "$$" "$epoch" > "$gen0.new.$$"; mv "$gen0.new.$$" "$gen0"; }
+    [ "$chg1" != 1 ] || { printf '%s:%s\n' "$$" "$epoch" > "$gen1.new.$$"; mv "$gen1.new.$$" "$gen1"; }
+
+    pair_slot_down() {
+        local ps=$1 patt=$2 pval=$3 ppend=$4 pgen=$5 pold=$6 pstate=${7:-} pe prest
+        if [ "$pold" != "$pval" ]; then
+            if [ "$pstate" != sim_down ]; then
+                if [ "$pstate" != sfun3 ]; then
+                    printf 'sfun5\n' > "$ppend"
+                    ok_slot "$ps" 'AT+SFUN=5' 30 || return 11
+                    printf 'sfun3\n' > "$ppend"
+                fi
+                ok_slot "$ps" 'AT+SFUN=3' 8 || return 11
+                printf 'sim_down\n' > "$ppend"
+            fi
+            invalidate_slot_caches "$ps"
+            printf '%s\n' "$pval" > "$HW/$patt" || return 12
+            [ "$(cat "$HW/$patt")" = "$pval" ] || return 12
+            read -r pe prest < /proc/uptime
+            printf '%s:%s\n' "$$" "$pe" > "$pgen.new.$$"
+            mv "$pgen.new.$$" "$pgen"
+        elif [ ! -e "$ppend" ]; then
+            : > "$ppend"
+        fi
+        return 0
+    }
+
+    profile_op check
+    local p0="" p1="" rc0=0 rc1=0
+    [ "$chg0" != 1 ] || { pair_slot_down 0 "$attr0" "$val0" "$pend0" "$gen0" "$old0" "$pstate0" & p0=$!; }
+    [ "$chg1" != 1 ] || { pair_slot_down 1 "$attr1" "$val1" "$pend1" "$gen1" "$old1" "$pstate1" & p1=$!; }
+    [ -z "$p0" ] || wait "$p0" || rc0=$?
+    [ -z "$p1" ] || wait "$p1" || rc1=$?
+    case "$rc0:$rc1" in
+        *12*) fail physical_mux_write_failed ;;
+        0:0) ;;
+        *) fail physical_card_power_failed ;;
+    esac
+
+    local need_settle=0
+    if [ "$chg0" = 1 ]; then
+        if [ "$old0" != "$val0" ] || [ "$pstate0" = sim_down ] || [ "$pstate0" = sfun5 ] || [ "$pstate0" = sfun3 ]; then
+            need_settle=1
+        fi
+    fi
+    if [ "$chg1" = 1 ]; then
+        if [ "$old1" != "$val1" ] || [ "$pstate1" = sim_down ] || [ "$pstate1" = sfun5 ] || [ "$pstate1" = sfun3 ]; then
+            need_settle=1
+        fi
+    fi
+    [ "$need_settle" != 1 ] || sleep 5
+
+    pair_slot_up() {
+        local ps=$1
+        mark_powering_up "$2" || return 1
+        if ! ok_slot "$ps" 'AT+SFUN=2' 8; then
+            if ! cpin_is_ready "$(query_slot "$ps" 'AT+CPIN?' 3 2>/dev/null || true)"; then
+                sleep 5
+                ok_slot "$ps" 'AT+SFUN=2' 8 || return 1
+            fi
+        fi
+        return 0
+    }
+    p0=""; p1=""; rc0=0; rc1=0
+    [ "$chg0" != 1 ] || { pair_slot_up 0 "$pend0" & p0=$!; }
+    [ "$chg1" != 1 ] || { pair_slot_up 1 "$pend1" & p1=$!; }
+    [ -z "$p0" ] || wait "$p0" || rc0=$?
+    [ -z "$p1" ] || wait "$p1" || rc1=$?
+    [ "$rc0" = 0 ] && [ "$rc1" = 0 ] || fail physical_card_power_failed
+
+    local wait0=0 wait1=0 ready0=0 ready1=0
+    [ "$chg0" != 1 ] || ! "$BIN/mu300-radio-allowed" 0 || wait0=1
+    [ "$chg1" != 1 ] || ! "$BIN/mu300-radio-allowed" 1 || wait1=1
+    if [ "$wait0" = 1 ] || [ "$wait1" = 1 ]; then
+        local n=0 wf0 wf1 ans0 ans1 cv0 cv1
+        wf0="$R/mu300/.pair-cpin0.$$"
+        wf1="$R/mu300/.pair-cpin1.$$"
+        while [ "$n" -lt 8 ] && { [ "$wait0" = 1 ] || [ "$wait1" = 1 ]; }; do
+            rm -f "$wf0" "$wf1"
+            p0=""; p1=""
+            [ "$wait0" != 1 ] || { ( query_slot 0 'AT+CPIN?' 3 > "$wf0" 2>/dev/null || true ) & p0=$!; }
+            [ "$wait1" != 1 ] || { ( query_slot 1 'AT+CPIN?' 3 > "$wf1" 2>/dev/null || true ) & p1=$!; }
+            [ -z "$p0" ] || wait "$p0" || true
+            [ -z "$p1" ] || wait "$p1" || true
+            if [ "$wait0" = 1 ]; then
+                ans0=$(cat "$wf0" 2>/dev/null || true)
+                cv0=$(cpin_line "$ans0")
+                if cpin_is_ready "$ans0"; then
+                    ready0=1; wait0=0
+                else
+                    case "$cv0" in *'SIM PIN'*|*'SIM PIN2'*|*'SIM PUK'*|*'SIM PUK2'*) wait0=0;; esac
+                fi
+            fi
+            if [ "$wait1" = 1 ]; then
+                ans1=$(cat "$wf1" 2>/dev/null || true)
+                cv1=$(cpin_line "$ans1")
+                if cpin_is_ready "$ans1"; then
+                    ready1=1; wait1=0
+                else
+                    case "$cv1" in *'SIM PIN'*|*'SIM PIN2'*|*'SIM PUK'*|*'SIM PUK2'*) wait1=0;; esac
+                fi
+            fi
+            [ "$wait0" = 1 ] || [ "$wait1" = 1 ] || break
+            n=$((n + 1))
+            [ "$n" -ge 8 ] || sleep 1
+        done
+        rm -f "$wf0" "$wf1"
+    fi
+
+    profile_op reconcile
+    pair_slot_finish() {
+        local ps=$1 p_ready=$2 ppend=$3 cur_cfun=""
+        invalidate_slot_caches "$ps"
+        if [ -x "$DASH/lock" ]; then
+            ( export MU300_SIM_CONTROL=1
+              . "$DASH/sim-scope.sh"
+              sim_scope "$ps" && "$DASH/lock" replay early
+            ) || logger -t "mu300-$model-sim" 'Selected card early replay unconfirmed'
+        fi
+        if [ "$p_ready" = 1 ] && "$BIN/mu300-radio-allowed" "$ps"; then
+            cur_cfun=$(query_slot "$ps" 'AT+CFUN?' 4 2>/dev/null | sed -n 's/^+CFUN: *\([0124]\)$/\1/p' || true)
+            if [ "$cur_cfun" != 1 ]; then
+                ok_slot "$ps" 'AT+SFUN=4' 20 || return 1
+            fi
+        fi
+        rm -f "$ppend"
+        return 0
+    }
+    p0=""; p1=""; rc0=0; rc1=0
+    [ "$chg0" != 1 ] || { pair_slot_finish 0 "$ready0" "$pend0" & p0=$!; }
+    [ "$chg1" != 1 ] || { pair_slot_finish 1 "$ready1" "$pend1" & p1=$!; }
+    [ -z "$p0" ] || wait "$p0" || rc0=$?
+    [ -z "$p1" ] || wait "$p1" || rc1=$?
+    [ "$rc0" = 0 ] && [ "$rc1" = 0 ] || fail physical_card_power_failed
+    return 0
+}
+
+route_one() {
+    local target_card="${2:-}" old_card="" _cs _ps
+    validate "$target_card"; hw_ready || fail physical_mux_unavailable
+    [ "$(readlink "$R/mu300-radio-on.owner" 2>/dev/null)" = "$PPID" ] || fail modem_busy
+    [ -e "$R/mu300-ril-handshake" ] || fail dual_boot_required
+    mapping=$(card_map "$board" "$target_card"); set -- "$1" $mapping
+    mode=$1; stack=$2; attribute=$3; value=$4
+    [ "$mode" != --pair-route ] || [ "$model" = f50pro ] || exit 2
+    [ "$attribute" != fixed ] || return 0
+    old=$(cat "$HW/$attribute")
+    pending=$R/mu300/${model}-route-pending-$stack
+    [ "$old" != "$value" ] || [ -e "$pending" ] || { profile_op reconcile; return 0; }
+    state=$(query 'AT+CFUN?' 4 | sed -n 's/^+CFUN: *\([0124]\)$/\1/p')
+    case "$state" in 0|1|2|4) ;; *) fail sim_read_failed;; esac
+    # No unrelated AT client may change a stack context between SFUN and mux.
+    mkdir -p "$R/mu300"
+    printf '%s\n' "$$" > "$R/mu300/sim-sequence"
+    trap 'rm -f "$R/mu300/sim-sequence"' EXIT
+    trap 'exit 143' INT TERM
+    # In-flight dashboard collectors must not republish the previous card
+    # after its files are invalidated, including when a rollback selects it.
+    read -r epoch rest < /proc/uptime
+    generation=$R/mu300/${model}-generation$stack
+    printf '%s:%s\n' "$$" "$epoch" > "$generation.new.$$"
+    mv "$generation.new.$$" "$generation"
+    pstate=$(cat "$pending" 2>/dev/null || true)
+    if [ "$old" != "$value" ]; then
+        profile_op check
+        if [ "$pstate" != sim_down ]; then
+            if [ "$pstate" != sfun3 ]; then
+                printf 'sfun5\n' > "$pending"
+                ok 'AT+SFUN=5' 30 || fail physical_card_power_failed
+                printf 'sfun3\n' > "$pending"
+            fi
+            ok 'AT+SFUN=3' 8 || fail physical_card_power_failed
+            printf 'sim_down\n' > "$pending"
+        fi
+        invalidate_slot_caches "$stack"
+        printf '%s\n' "$value" > "$HW/$attribute" || fail physical_mux_write_failed
+        [ "$(cat "$HW/$attribute")" = "$value" ] || fail physical_mux_write_failed
+        read -r epoch rest < /proc/uptime
+        printf '%s:%s\n' "$$" "$epoch" > "$generation.new.$$"
+        mv "$generation.new.$$" "$generation"
+        # Original EVENT_ESIM_DOWN_AND_UP / EVENT_PSIM_DOWN_AND_UP delay.
+        sleep 5
+    elif { [ "$pstate" = sim_down ] || [ "$pstate" = sfun5 ] || [ "$pstate" = sfun3 ]; } && { [ "$mode" = --route ] || [ "$mode" = --pair-route ]; }; then
+        # Honor EVENT_PSIM_DOWN_AND_UP delay when rolling back immediately after any pending power/mux state.
+        sleep 5
+    else
+        [ -e "$pending" ] || : > "$pending"
+    fi
+    mark_powering_up "$pending" || fail physical_card_power_failed
+    if ! ok 'AT+SFUN=2' 8; then
+        if ! cpin_is_ready "$(query 'AT+CPIN?' 3 2>/dev/null || true)"; then
+            sleep 5
+            ok 'AT+SFUN=2' 8 || fail physical_card_power_failed
+        fi
+    fi
+    # A SIM power command completing does not mean the card has finished
+    # answering ATR/CPIN. Do not let the logical switch reject it too early.
+    # An unplugged saved card must not prevent the peer stack booting.
+    card_ready=0
+    if [ "$model:$mode" = f50pro:--boot-route ] && [ ! -e "$R/mu300-dual-radio-ready" ]; then
+        # Cold-boot shared dual-radio initialization owns boot readiness.
+        # Do not delay the data SIM by waiting again on a routed empty peer.
+        :
+    elif [ "$mode" = --pair-route ] && ! "$BIN/mu300-radio-allowed" "$stack"; then
+        : # A user-disabled stack needs no ATR wait or RF enable.
+    elif wait_card; then
+        card_ready=1
+    else
+        case $mode in --boot-route|--pair-route) ;; *) fail "${CARD_WAIT_REASON:-sim_not_ready}";; esac
+    fi
+    # Clear only transient serving/identity snapshots, never SMS or traffic.
+    invalidate_slot_caches "$stack"
+    profile_op reconcile
+    if [ "$mode" = --route ] || [ "$mode" = --pair-route ]; then
+        # A disabled SIM2 can be explicitly enabled by the enclosing data
+        # switch. Replay while it is still RF-off, before that controller's
+        # SFUN=4 too, not only when its old permission was already on.
+        if [ -x "$DASH/lock" ]; then
+            ( export MU300_SIM_CONTROL=1
+              . "$DASH/sim-scope.sh"
+              sim_scope "$stack" && "$DASH/lock" replay early
+            ) || logger -t "mu300-$model-sim" 'Selected card early replay unconfirmed'
+        fi
+        # Preserve user RF permissions. Selecting SIM2 explicitly opts in
+        # later through the existing RF controller, outside this RF mutex.
+        if [ "$card_ready" = 1 ] && "$BIN/mu300-radio-allowed" "$stack"; then
+            cur_cfun=$(query 'AT+CFUN?' 4 2>/dev/null | sed -n 's/^+CFUN: *\([0124]\)$/\1/p' || true)
+            if [ "$cur_cfun" != 1 ]; then
+                ok 'AT+SFUN=4' 20 || fail physical_card_power_failed
+            fi
+        fi
+    fi
+    rm -f "$pending"
+    return 0
+}
+case ${1:-} in
+    --route|--pair-route) route_one "$@"; exit $?;;
+    --pair-route-two) route_pair_two "$@"; exit $?;;
+    --boot-route)
+        route_one "$@" || exit $?
+        clear_stale_switch_incomplete
+        exit 0;;
+    --boot-pair)
+        [ "$model" = f50pro ] || exit 2
+        route_one --boot-route "$2" || exit $?
+        route_one --boot-route "$3" || exit $?
+        clear_stale_switch_incomplete
+        exit 0;;
+    --boot-all)
+        for boot_card in $(u30pro_boot_cards "$board" "$2"); do
+            route_one --boot-route "$boot_card" || exit $?
+        done
+        clear_stale_switch_incomplete
+        exit 0;;
+esac
+
+
+[ "${1:-}" = apply ] || exit 2
+target=${2:-}; validate "$target"; hw_ready || fail physical_mux_unavailable
+[ -e "$R/mu300-dual-radio-ready" ] && [ ! -e "$R/mu300/${model}-switch-incomplete" ] || fail dual_boot_required
+mapping=$(card_map "$board" "$target"); set -- $mapping
+stack=$1; attribute=$2; value=$3
+permission=0; "$BIN/mu300-radio-allowed" "$stack" || permission=$?
+case "$permission:$stack" in
+    0:*|1:1) ;;
+    1:0) { [ "$model" = f50pro ] || [ "$model" = u30pro ]; } &&
+        [ "$("$BIN/mu300-radio-allowed" --dsds)" = 0 ] || fail 'Enable the target SIM radio before switching';;
+    *) fail 'Enable the target SIM radio before switching';;
+esac
+
+# Share the unified sim-control.lock + unisoc-data-sim-switch hierarchy with f50pro-card-pair & mu300-sim-radio
+native=${MU300_SIM_CONTROL_LOCK:-$R/mu300/sim-control.lock}
+mkdir -p "$(dirname "$native")"
+exec 9>"$native"
+flock -n 9 || fail modem_busy
+gate=${MU300_SIM_MUTEX:-$R/unisoc-data-sim-switch}
+acquire_sim_gate "$gate" || fail modem_busy
+trap 'if [ "$(cat "$gate/pid" 2>/dev/null)" = "$$" ] || [ ! -e "$gate/pid" ]; then rm -f "$gate/pid"; rmdir "$gate" 2>/dev/null || true; fi' EXIT
+trap 'exit 143' INT TERM
+[ ! -d "$R/unisoc-modem-lock-apply" ] || fail modem_busy
+wan=$(cfg data_interface); wan=${wan:-wan}
+case "$wan" in *[!A-Za-z0-9_]*|'') exit 2;; esac
+status=$(ubus -t 3 call "network.interface.$wan" status) || fail sim_read_failed
+autostart=$(printf '%s' "$status" | jsonfilter -e '@.autostart')
+case "$autostart" in true|false) ;; *) fail sim_read_failed;; esac
+old_data=$(cfg data_sim); old_data=${old_data:-0}
+case "$old_data" in 0|1) ;; *) fail sim_read_failed;; esac
+old_actual=$(stack=0; query 'AT+SPSWDATA?' 4 | sed -n 's/^+SPSWDATA: *\([01]\)$/\1/p')
+case "$old_actual" in 0|1) ;; *) fail sim_read_failed;; esac
+old_pref=$(cfg "${model}_card")
+old_route0=; old_route1=
+if [ "$model" = f50pro ]; then old_route0=$(cfg f50pro_route0); old_route1=$(cfg f50pro_route1); fi
+chip=$(cat "$HW/chip_select"); psim=$(cat "$HW/psim_select")
+previous=$(active_card "$stack" "$chip" "$psim") || fail sim_read_failed
+logical() { MU300_DATA_SIM_GATE_HELD=1 "$BIN/mu300-data-sim" apply "$1"; }
+remember() {
+    uci -q set "unisoc_modem.main.${model}_card=$target" || return 1
+    if [ "$model" = f50pro ]; then
+        local live_chip live_psim source0 source1
+        live_chip=$(cat "$HW/chip_select"); live_psim=$(cat "$HW/psim_select")
+        source0=$(active_card 0 "$live_chip" "$live_psim") || return 1
+        source1=$(active_card 1 "$live_chip" "$live_psim") || return 1
+        uci -q set "unisoc_modem.main.f50pro_route0=$source0" &&
+        uci -q set "unisoc_modem.main.f50pro_route1=$source1" || return 1
+    fi
+    uci -q commit unisoc_modem
+}
+# No physical change: let the existing transaction handle same-card no-op,
+# SIM2 opt-in, WAN intent and rollback. Do not add a gratuitous ifdown.
+if [ "$previous" = "$target" ]; then
+    profile_op reconcile
+    logical "$stack" || exit 1
+    if ! remember; then
+        uci -q revert unisoc_modem.main.${model}_card || true
+        uci -q revert unisoc_modem.main.f50pro_route0 || true
+        uci -q revert unisoc_modem.main.f50pro_route1 || true
+        logical "$old_actual" || fail sim_rollback_failed
+        fail storage_failed
+    fi
+    exit 0
+fi
+
+# Displacing a mounted physical card on $stack: enforce backend VoWiFi / active-call guard BEFORE ifdown or mux!
+if [ "$model" = f50pro ]; then
+    check_vowifi_slot_guard "$stack"
+fi
+
+wait_down() {
+    local n=0 status
+    while [ "$n" -lt 10 ]; do
+        status=$(ubus -t 3 call "network.interface.$wan" status) || return 1
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.up')" = false ] &&
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.pending')" != true ] && return 0
+        sleep 1; n=$((n+1))
+    done
+    return 1
+}
+# The card being left may have parked netifd at available:false (for example
+# QUOTA_EXCEEDED or ROAMING_DISABLED). The selected card's own setup decides
+# again, so clear it right before ifup; ifup alone cannot start it.
+wan_ifup() {
+    local cur_avail
+    cur_avail=$(ubus -t 2 call "network.interface.$wan" status 2>/dev/null | jsonfilter -e '@.available' 2>/dev/null || true)
+    [ "$cur_avail" != false ] || ubus -t 3 call "network.interface.$wan" notify_proto '{"action":5,"available":true}' >/dev/null 2>&1 || true
+    ifup "$wan"
+}
+ifdown "$wan" || fail data_disconnect_failed
+if ! wait_down; then
+    [ "$autostart" = false ] || wan_ifup || fail sim_rollback_failed
+    fail data_disconnect_failed
+fi
+mkdir -p "$R/mu300"; : > "$R/mu300/${model}-switch-incomplete"
+route() { "$BIN/mobile-data" radio-locked "$SELF" --route "$1"; }
+restore() {
+    uci -q revert "unisoc_modem.main.${model}_card" || true
+    uci -q revert unisoc_modem.main.f50pro_route0 || true
+    uci -q revert unisoc_modem.main.f50pro_route1 || true
+    route "$previous" && logical "$old_actual" || return 1
+    uci -q set "unisoc_modem.main.data_sim=$old_data" || return 1
+    if [ -n "$old_pref" ]; then uci -q set "unisoc_modem.main.${model}_card=$old_pref" || return 1;
+    else uci -q delete unisoc_modem.main.${model}_card || true; fi
+    if [ "$model" = f50pro ]; then
+        if [ -n "$old_route0" ]; then uci -q set "unisoc_modem.main.f50pro_route0=$old_route0" || return 1;
+        else uci -q delete unisoc_modem.main.f50pro_route0 || true; fi
+        if [ -n "$old_route1" ]; then uci -q set "unisoc_modem.main.f50pro_route1=$old_route1" || return 1;
+        else uci -q delete unisoc_modem.main.f50pro_route1 || true; fi
+    fi
+    uci -q commit unisoc_modem || return 1
+    [ "$autostart" = false ] || wan_ifup || return 1
+    rm -f "$R/mu300/${model}-switch-incomplete"
+}
+trap 'restore || echo sim_rollback_failed >&2; exit 143' INT TERM
+if route "$target" && logical "$stack" && remember; then
+    rm -f "$R/mu300/${model}-switch-incomplete"
+    [ "$autostart" = false ] || wan_ifup || logger -t "mu300-$model-sim" 'Card selected; netifd start failed'
+    exit 0
+fi
+restore || fail sim_rollback_failed
+fail sim_switch_failed_restored

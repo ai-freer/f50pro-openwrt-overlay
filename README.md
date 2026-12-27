@@ -1,0 +1,46 @@
+# F50 Pro OpenWrt 固件覆盖层
+
+面向 ZTE F50 Pro 的源码预览，包含 OpenWrt 覆盖层、LuCI 界面及离线测试。需要匹配的设备系统、驱动与运行时。这里没有可直接刷写的完整镜像，也不附带任何运营商、移动终端或局域网的实际配置。
+
+## 许可与署名
+
+**本项目提供受限源码。** F50 Pro Source contributors 有权许可的新增部分采用 [MIT + NO CLAUDE 1.0](LICENSES/LicenseRef-MITNC-1.0.txt)。上游 tanjiu90 的原创部分受 [PolyForm Noncommercial 1.0.0](LICENSE) 和 [NOTICE](NOTICE) 约束，另含 dikeckaan 及 33333s 的 MIT 许可内容。整套覆盖层不符合 [OSI 开源定义](https://opensource.org/osd) 第 5、6 条，不能依标准 MIT 条款商用整包。
+
+使用或再分发前请查看 [署名及交付要求](THIRD_PARTY_NOTICES.md) 和 [逐文件来源](PROVENANCE.json)。请保留全部许可文件，勿单独分发缺少声明的固件子目录。
+
+## 离线验证
+
+在源码根目录执行 `sh firmware/tests/run-all.sh`。需要 Python 3、Node.js 和常用 POSIX 工具。测试使用模拟响应，无需连接设备。不要在开发电脑上执行覆盖层的 `apply.sh`。
+
+`python3 -B firmware/tests/test-notices.py` 可以单独检查分发目录。每次增删文件或改动内容后，先复核来源、修改说明与许可，再更新 `PROVENANCE.json` 中对应条目和 SHA-256。清单自身不记录自哈希。测试会拒绝未登记文件、声明缺失或内容漂移。
+
+## 流量与设备权限
+
+- 定时换套餐和手动切卡使用相同的互斥锁。操作冲突、映射不符或写入回读失败时保留待办。共享池按设备日期展示同一份历史，缺失日期不参与日均。
+- 单独改名会保留原权限。USB 身份依赖系统提供的设备记录。没有可靠来源时显示连接方式未知。
+- 修改权限后会核实生效规则，失败时重试一次。出现「权限待核实」时应在可信设备上再次核实。设备端可执行 `f50pro-security-sync --verify` 只读检查。选配的服务规则使用 `ts_mac_service_web` 中的单一 TCP 目标端口，选配 DNS 规则使用 TCP 和 UDP 53。请先在匹配的设备上验证本地防火墙和服务配置。
+
+## 设备侧配置
+
+- 设备档案首次初始化为空，已有的档案会保留。USB 网络使用 gadget 驱动分配的地址，依赖固定 MAC 的部署需自行配置。
+- `f50pro-security-sync` 默认对未授权无线设备启用访客隔离，仅放行 USB 维护口与 `/etc/f50app/devices.json` 中标记为「已信任」（`me`/`trusted`/`family`）的 MAC；同步联动 OpenClash 白名单模式（`lan_ac_mode=1` + `lan_ac_white_macs`）及可选的防火墙规则节 `ts_mac_service_web` / `ts_mac_service_dns`。
+- 运行 `apply.sh` 时会自动收敛 `uhttpd.main.redirect_https=1`（HTTP 强制跳转 HTTPS）、`firewall.tailscale_zone.input=REJECT`（仅保留 ICMP Ping）以及 `logd` 1024 KiB 日志缓冲（`log_size` / `log_buffer_size`）。
+- 可选的 Tailscale 服务检测读取设备上的 `/etc/f50app/service.json`。缺少有效配置时显示「未配置」，不主动探测。下方为虚构的测试数据。请换成当前 Tailnet 中已核对的对端和域名，端口为 HTTP 服务端口，最多检查 6 个 HTML 路径。
+- 可选的摄像头检测要求设备提供 `/etc/f50pro-camera/` 下的 user、host 和 identity，并提前核对 SSH 主机密钥。仅在手动触发时调用中继的 first、second 两个受限命令。配置与密钥只保存在设备上。
+- OpenClash 读取当前配置路径。仅显式设置 UCI 的 `openclash.config.f50_subscription` 且相应订阅节名称与当前配置文件匹配时启用订阅刷新。订阅地址留在设备上。
+
+```json
+{"host":"web.example.test","peer":"100.64.0.9","port":8000,"pages":["/","/status"]}
+```
+
+不要提交部署记录、真实测试采样、地址、密钥、证书或设备备份。版本变更后应重新审查源码与授权，独立进行硬件兼容性和恢复测试。
+
+## 图标构建
+
+已随附三个尺寸的 PNG。只有重建图标时才需要 librsvg 的 `rsvg-convert`。在项目根目录执行以下命令。
+
+```sh
+for n in 180 192 512; do
+  rsvg-convert -w "$n" -h "$n" artwork/signal.svg -o "firmware/etc/f50pro-local/files/www/luci-static/f50app/icon-$n.png"
+done
+```

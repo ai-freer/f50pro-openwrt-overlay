@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Hotspot signal</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2=".75" y2="1">
+      <stop stop-color="#253d84"/>
+      <stop offset="1" stop-color="#111931"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#sky)"/>
+  <g fill="none" stroke="#fbfcff" stroke-width="34" stroke-linecap="round">
+    <path d="M110 218Q256 75 402 218"/>
+    <path d="M163 272Q256 181 349 272"/>
+    <path d="M216 326Q256 288 296 326"/>
+  </g>
+  <circle fill="#65edca" cx="256" cy="384" r="24"/>
+</svg>

@@ -1,0 +1,405 @@
+#!/bin/sh
+# Idempotent security, logging, and default-guest trusted-MAC whitelist convergence for F50 Pro.
+# --verify performs only reads. A write is successful only after readback.
+set -eu
+
+MODE="${1:---all}"
+case "$MODE" in
+    --all|--devices-only|--verify|--rpc-locked) ;;
+    *)
+        echo "Usage: $0 [--all|--devices-only|--verify]" >&2
+        exit 2
+        ;;
+esac
+
+DEVICES_FILE="${F50PRO_DEVICES_FILE:-/etc/f50app/devices.json}"
+INIT_DIR="${F50PRO_INIT_DIR:-/etc/init.d}"
+OC_CONFIG="${F50PRO_OC_CONFIG:-/etc/config/openclash}"
+GADGET_DIR="${F50PRO_GADGET_DIR:-/sys/kernel/config/usb_gadget}"
+STATE_DIR="${F50PRO_STATE_DIR:-/var/run}"
+PENDING="$STATE_DIR/f50pro-security.pending"
+# Reserved placeholder for an empty allow list: only the local bit is set.
+SENTINEL_MAC="$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 2 0 0 0 0 0)"
+BROADCAST_MAC="$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 255 255 255 255 255 255)"
+
+log_msg() {
+    logger -t f50pro-security "$1" 2>/dev/null || true
+}
+
+norm_mac() {
+    printf '%s' "$1" | tr 'A-F' 'a-f'
+}
+
+is_valid_mac() {
+    printf '%s\n' "$1" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+}
+
+oc_is_running() {
+    pidof clash >/dev/null 2>&1 || pidof clash_meta >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1
+}
+
+sync_system_services() {
+    # 1. logd ring buffer: OpenWrt logd reads log_size / log_buffer_size (1024 KiB)
+    if command -v uci >/dev/null 2>&1; then
+        cur_log_size="$(uci -q get system.@system[0].log_size || true)"
+        cur_log_buf="$(uci -q get system.@system[0].log_buffer_size || true)"
+        if [ "$cur_log_size" != "1024" ] || [ "$cur_log_buf" != "1024" ]; then
+            uci set system.@system[0].log_size='1024'
+            uci set system.@system[0].log_buffer_size='1024'
+            uci commit system
+            log_msg "updated system log_size/log_buffer_size to 1024 KiB"
+        fi
+        if [ -x "$INIT_DIR/log" ] && ! ps w 2>/dev/null | grep -q '/sbin/[l]ogd -S 1024'; then
+            "$INIT_DIR/log" restart 8>&- 9>&- >/dev/null 2>&1 || true
+            log_msg "restarted logd to apply -S 1024"
+        fi
+
+        # 2a. Enforce HTTP -> HTTPS redirect on uhttpd
+        cur_redir="$(uci -q get uhttpd.main.redirect_https || true)"
+        if [ -n "$(uci -q get uhttpd.main || true)" ] && [ "$cur_redir" != "1" ]; then
+            uci set uhttpd.main.redirect_https='1'
+            uci commit uhttpd
+            if [ -x "$INIT_DIR/uhttpd" ]; then
+                "$INIT_DIR/uhttpd" reload 8>&- 9>&- >/dev/null 2>&1 || "$INIT_DIR/uhttpd" restart 8>&- 9>&- >/dev/null 2>&1 || true
+            fi
+            log_msg "enabled uhttpd redirect_https=1"
+        fi
+
+        # 2b. Tighten Tailscale zone input to REJECT (allow ICMP echo-request only)
+        if [ -n "$(uci -q get firewall.tailscale_zone || true)" ]; then
+            ts_in="$(uci -q get firewall.tailscale_zone.input || true)"
+            ts_fwd="$(uci -q get firewall.tailscale_zone.forward || true)"
+            ts_ping="$(uci -q get firewall.ts_allow_ping || true)"
+            if [ "$ts_in" != "REJECT" ] || [ "$ts_fwd" != "REJECT" ] || [ -z "$ts_ping" ]; then
+                uci set firewall.tailscale_zone.input='REJECT'
+                uci set firewall.tailscale_zone.forward='REJECT'
+                uci set firewall.ts_allow_ping='rule'
+                uci set firewall.ts_allow_ping.name='Allow-Tailscale-Ping'
+                uci set firewall.ts_allow_ping.src='tailscale'
+                uci set firewall.ts_allow_ping.proto='icmp'
+                uci set firewall.ts_allow_ping.icmp_type='echo-request'
+                uci set firewall.ts_allow_ping.target='ACCEPT'
+                uci commit firewall
+                if [ -x "$INIT_DIR/firewall" ]; then
+                    "$INIT_DIR/firewall" reload 8>&- 9>&- >/dev/null 2>&1
+                fi
+                log_msg "tightened firewall tailscale_zone input=REJECT with ping-only rule"
+            fi
+        fi
+    fi
+}
+
+collect_protected_usb_macs() {
+    {
+        for f in "$GADGET_DIR"/*/functions/*.usb0/host_addr; do
+            [ -r "$f" ] && cat "$f" 2>/dev/null || true
+        done
+        if command -v uci >/dev/null 2>&1; then
+            for sec in mac_usb_ncm mu300_usb; do
+                raw="$(uci -q get "dhcp.${sec}.mac" || true)"
+                for tok in $raw; do
+                    printf '%s\n' "$tok"
+                done
+            done
+        fi
+        if command -v bridge >/dev/null 2>&1; then
+            bridge fdb show br br-lan dev usb0 2>/dev/null | awk '!/permanent/ && $1 ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/ { print $1 }' || true
+        fi
+    } | tr 'A-F' 'a-f' | grep -E '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | sort -u || true
+}
+
+extract_trusted_macs_raw() {
+    [ -r "$DEVICES_FILE" ] || return 1
+    if command -v ucode >/dev/null 2>&1; then
+        ucode -e '
+import * as fs from "fs";
+let d = null;
+try { d = json(fs.readfile(ARGV[0]) || "null"); } catch (e) { d = null; }
+if (type(d) != "object") exit(1);
+for (let mac, prof in d) {
+    if (type(prof) != "object") continue;
+    let o = prof.owner;
+    if (o != "me" && o != "trusted" && o != "family") continue;
+    let m = lc(trim("" + mac));
+    if (match(m, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) print(m + "\n");
+}
+' "$DEVICES_FILE" 2>/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, re, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(d, dict): raise SystemExit(1)
+if isinstance(d, dict):
+    for mac, prof in d.items():
+        if isinstance(prof, dict) and prof.get("owner") in ("me", "trusted", "family"):
+            m = str(mac).strip().lower()
+            if re.match(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$", m):
+                print(m)
+' "$DEVICES_FILE" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+read_expected() {
+    real_trusted_macs=""
+    all_trusted_macs="$SENTINEL_MAC"
+    nft_elems="$SENTINEL_MAC"
+
+    if [ "${1:-}" = usb-only ]; then
+        profile_macs=""
+    else
+        profile_macs="$(extract_trusted_macs_raw)" || return 1
+    fi
+    for m in $({ collect_protected_usb_macs; printf '%s\n' "$profile_macs"; } | tr 'A-F' 'a-f' | grep -E '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | sort -u || true); do
+        m="$(norm_mac "$m")"
+        is_valid_mac "$m" || continue
+        [ "$m" = "$SENTINEL_MAC" ] && continue
+        if [ -n "$real_trusted_macs" ]; then
+            real_trusted_macs="$real_trusted_macs $m"
+        else
+            real_trusted_macs="$m"
+        fi
+        all_trusted_macs="$all_trusted_macs $m"
+        nft_elems="$nft_elems, $m"
+    done
+
+    # With no enrolled clients, restrict optional service rules to the
+    # placeholder as well; an empty UCI source list would allow any source.
+    if [ -z "$real_trusted_macs" ]; then real_trusted_macs="$SENTINEL_MAC"; fi
+}
+
+# Compare complete sets independent of nft element order. Check the live
+# forwarding rules too: committed UCI alone does not prove a successful reload.
+members() {
+    printf '%s\n' "$1" | grep -Eo '([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}' | tr A-F a-f | LC_ALL=C sort -u
+}
+
+verify_home() {
+    expected_home="$(members "$real_trusted_macs")"
+    [ -n "$(uci -q get firewall.ts_mac_service_web || true)" ] || return 0
+    port="$(uci -q get firewall.ts_mac_service_web.dest_port)" || return 1
+    case "$port" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    rules="$(nft -n list chain inet fw4 forward_lan)" || return 1
+    set -- "tcp dport $port"
+    if [ -n "$(uci -q get firewall.ts_mac_service_dns || true)" ]; then
+        set -- "$@" 'tcp dport 53' 'udp dport 53'
+    fi
+    for spec in "$@"; do
+        line="$(printf '%s\n' "$rules" | grep -F "$spec " | grep -F 'jump accept_to_tailscale')" || return 1
+        [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || return 1
+        [ -n "$(members "$line")" ] || return 1
+        [ "$(members "$line")" = "$expected_home" ] || return 2
+    done
+}
+
+verify_policy() {
+    expected="$(members "$all_trusted_macs")"
+    for table in 'bridge f50pro_guest_bridge' 'inet f50pro_guest_guard'; do
+        actual="$(nft list set $table trusted_macs)" || return 1
+        [ "$(members "$actual")" = "$expected" ] || return 1
+    done
+    bridge_rules="$(nft list chain bridge f50pro_guest_bridge forward)" || return 1
+    case "$bridge_rules" in *'hook forward'*'ether saddr != @trusted_macs drop'*) ;; *) return 1 ;; esac
+    guard_rules="$(nft list table inet f50pro_guest_guard)" || return 1
+    case "$guard_rules" in *'hook input'*'ether saddr @trusted_macs accept'*'jump guest_input'*) ;; *) return 1 ;; esac
+    case "$guard_rules" in *'hook forward'*'ether saddr != @trusted_macs jump guest_forward'*) ;; *) return 1 ;; esac
+    if [ -f "$OC_CONFIG" ] || oc_is_running; then
+        [ "$(uci -q get openclash.config.lan_ac_mode)" = 1 ] || return 1
+        [ -z "$(uci -q get openclash.config.lan_ac_black_macs || true)" ] || return 1
+        actual="$(uci -q get openclash.config.lan_ac_white_macs)" || return 1
+        [ "$(members "$actual")" = "$expected" ] || return 1
+        if actual="$(nft list set inet fw4 lan_ac_white_macs 2>/dev/null)"; then
+            [ "$(members "$actual")" = "$expected" ] || return 1
+        elif oc_is_running || [ "$(uci -q get openclash.config.enable || true)" = 1 ]; then
+            return 1
+        fi
+    fi
+    [ -n "$(uci -q get firewall.ts_mac_service_web || true)" ] || return 0
+    for sec in ts_mac_service_web ts_mac_service_dns; do
+        [ -n "$(uci -q get firewall.$sec || true)" ] || continue
+        actual="$(uci -q get firewall.$sec.src_mac)" || return 1
+        [ "$(members "$actual")" = "$(members "$real_trusted_macs")" ] || return 1
+    done
+    verify_home
+}
+
+install_guards() {
+    # Atomic default-guest isolation + @trusted_macs whitelist (USB port always exempted)
+    if command -v nft >/dev/null 2>&1; then
+        nft -f - >/dev/null 2>&1 <<EOF
+table bridge f50pro_guest_bridge
+delete table bridge f50pro_guest_bridge
+table bridge f50pro_guest_bridge {
+    set trusted_macs {
+        type ether_addr
+        elements = { $nft_elems }
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "usb0" meta mark set 0x557362 accept
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname != "usb0" ether saddr != @trusted_macs drop
+        oifname "usb0" accept
+        ether daddr @trusted_macs accept
+        ether daddr $BROADCAST_MAC accept
+        ip6 daddr ff02::/16 accept
+        ip daddr 224.0.0.0/4 accept
+        drop
+    }
+}
+table inet f50pro_guest_guard
+delete table inet f50pro_guest_guard
+table inet f50pro_guest_guard {
+    set trusted_macs {
+        type ether_addr
+        elements = { $nft_elems }
+    }
+    chain input {
+        type filter hook input priority -5; policy accept;
+        iifname "usb0" accept
+        iifname "br-lan" meta mark 0x557362 accept
+        iifname "br-lan" ether saddr @trusted_macs accept
+        iifname "br-lan" jump guest_input
+    }
+    chain guest_input {
+        udp dport { 53, 67, 547 } accept
+        tcp dport 53 accept
+        ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+        icmpv6 type { echo-request, destination-unreachable, packet-too-big, time-exceeded, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+        ip6 saddr fe80::/10 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept
+        meta l4proto tcp reject with tcp reset
+        reject
+    }
+    chain forward {
+        type filter hook forward priority -5; policy accept;
+        iifname "br-lan" ether saddr != @trusted_macs jump guest_forward
+        oifname "br-lan" ether daddr != @trusted_macs ct state != { established, related } drop
+    }
+    chain guest_forward {
+        oifname { "br-lan", "tailscale0", "usb0" } reject
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15 } meta l4proto tcp reject with tcp reset
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15 } reject
+        ip6 daddr { fc00::/7, fe80::/10 } meta l4proto tcp reject with tcp reset
+        ip6 daddr { fc00::/7, fe80::/10 } reject
+    }
+}
+EOF
+    fi
+
+}
+
+sync_trusted_whitelist() {
+    install_guards
+    # Sync OpenClash to native MAC whitelist mode (lan_ac_mode=1 + lan_ac_white_macs)
+    if command -v uci >/dev/null 2>&1 && [ -f "$OC_CONFIG" ]; then
+        cur_mode="$(uci -q get openclash.config.lan_ac_mode || true)"
+        cur_black="$(uci -q get openclash.config.lan_ac_black_macs || true)"
+        cur_white="$(uci -q get openclash.config.lan_ac_white_macs || true)"
+        cur_norm="$(printf '%s\n' "$cur_white" | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
+        want_norm="$(printf '%s\n' "$all_trusted_macs" | xargs 2>/dev/null || true)"
+        if [ "$cur_mode" != "1" ] || [ -n "$cur_black" ] || [ "$cur_norm" != "$want_norm" ]; then
+            uci set openclash.config.lan_ac_mode='1'
+            uci -q delete openclash.config.lan_ac_black_macs || true
+            uci -q delete openclash.config.lan_ac_white_macs || true
+            for m in $all_trusted_macs; do
+                uci add_list openclash.config.lan_ac_white_macs="$m"
+            done
+            uci commit openclash
+            log_msg "synced openclash lan_ac_mode=1 and lan_ac_white_macs"
+        fi
+    fi
+
+    # Live-update OpenClash whitelist nft set when running
+    if command -v nft >/dev/null 2>&1; then
+        if nft list set inet fw4 lan_ac_white_macs >/dev/null 2>&1; then
+            nft -f - >/dev/null 2>&1 <<EOF
+flush set inet fw4 lan_ac_white_macs
+add element inet fw4 lan_ac_white_macs { $nft_elems }
+EOF
+        fi
+    fi
+
+    # Sync optional Tailscale service firewall MAC whitelist (web + DNS)
+    fw_changed=0
+    if command -v uci >/dev/null 2>&1 && [ -n "$real_trusted_macs" ] && [ -n "$(uci -q get firewall.ts_mac_service_web || true)" ]; then
+        cur_ts_web="$(uci -q get firewall.ts_mac_service_web.src_mac || true)"
+        cur_ts_dns="$(uci -q get firewall.ts_mac_service_dns.src_mac || true)"
+        web_norm="$(printf '%s\n' "$cur_ts_web" | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
+        dns_norm="$(printf '%s\n' "$cur_ts_dns" | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
+        want_ts_norm="$(printf '%s\n' "$real_trusted_macs" | xargs 2>/dev/null || true)"
+        if [ "$web_norm" != "$want_ts_norm" ] || { [ -n "$(uci -q get firewall.ts_mac_service_dns || true)" ] && [ "$dns_norm" != "$want_ts_norm" ]; }; then
+            uci -q delete firewall.ts_mac_service_web.src_mac || true
+            for m in $real_trusted_macs; do
+                uci add_list firewall.ts_mac_service_web.src_mac="$m"
+            done
+            if [ -n "$(uci -q get firewall.ts_mac_service_dns || true)" ]; then
+                uci -q delete firewall.ts_mac_service_dns.src_mac || true
+                for m in $real_trusted_macs; do
+                    uci add_list firewall.ts_mac_service_dns.src_mac="$m"
+                done
+            fi
+            uci commit firewall
+            fw_changed=1
+            log_msg "synced Tailscale service firewall src_mac whitelist"
+        fi
+    fi
+
+    # Don't reload for an unreadable ruleset. Allow one extra reload for a
+    # verified mismatch, even when a previous attempt already committed UCI.
+    if [ "$fw_changed" = "1" ]; then
+        rm -f "$PENDING.retried"
+    elif verify_home; then
+        return 0
+    else
+        [ "$?" -eq 2 ] || return 1
+        if [ -e "$PENDING.retried" ] && [ "$MODE" != "--rpc-locked" ]; then return 1; fi
+        : > "$PENDING.retried"
+    fi
+    if [ -x "$INIT_DIR/firewall" ]; then
+        "$INIT_DIR/firewall" reload 8>&- 9>&- >/dev/null 2>&1
+        # A reload may rebuild the live set. Never report a queued restart as
+        # success; let the existing OpenClash firewall hook finish and verify.
+        if oc_is_running; then sleep 1; fi
+    fi
+}
+
+if [ "$MODE" = "--verify" ]; then
+    read_expected
+    verify_policy
+    exit 0
+fi
+umask 077
+# The rpcd parent already holds devices.lock until this command returns.
+# Other writers must acquire it before reading profiles or clearing pending.
+if [ "$MODE" != "--rpc-locked" ]; then
+    exec 8>"$STATE_DIR/f50pro-devices.lock"
+    flock -n 8 || exit 1
+fi
+exec 9>"$STATE_DIR/f50pro-security.lock"
+flock -n 9 || exit 1
+: > "$PENDING"
+trap 'log_msg "WARN: trusted device policy not verified"' EXIT
+if [ "$MODE" = "--all" ]; then
+    sync_system_services
+fi
+if ! read_expected; then
+    # Keep existing guards. On a cold boot protect LAN before returning an error.
+    if ! nft list set bridge f50pro_guest_bridge trusted_macs >/dev/null 2>&1 ||
+       ! nft list set inet f50pro_guest_guard trusted_macs >/dev/null 2>&1; then
+        read_expected usb-only
+        install_guards
+    fi
+    exit 1
+fi
+sync_trusted_whitelist
+verify_policy
+rm -f "$PENDING" "$PENDING.retried"
+trap - EXIT
+exit 0

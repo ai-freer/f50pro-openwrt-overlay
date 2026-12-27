@@ -1,0 +1,106 @@
+#!/bin/sh
+# Guard exclusive data mode and dual-uplink IPv6 standby on uplink interface events (IPv4 + IPv6 + DNS safe)
+case "$ACTION" in
+    ifup|ifupdate|ifdown) ;;
+    *) exit 0 ;;
+esac
+case "$INTERFACE" in
+    wan|wan6|wwan|wwan6|wwan_6) ;;
+    *) exit 0 ;;
+esac
+
+KEY_DISPATCH="${F50PRO_KEY_DISPATCH:-/usr/libexec/f50pro-key-dispatch.sh}"
+
+# Cache current wwan gateway for diagnostics / fallback (never waits for the lock below)
+if [ "$INTERFACE" = "wwan" ] && [ "$ACTION" != "ifdown" ]; then
+    gw="$(ubus -t 3 call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' -e '@.inactive.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | grep -Ev '^(0\.0\.0\.0)?$' | head -n 1 || true)"
+    if [ -n "$gw" ]; then
+        mkdir -p /tmp/run 2>/dev/null || true
+        printf '%s\n' "$gw" > /tmp/run/f50pro-wwan-gw.tmp
+        mv -f /tmp/run/f50pro-wwan-gw.tmp /tmp/run/f50pro-wwan-gw
+    fi
+fi
+
+MODE_PERSIST="${F50PRO_MODE_FILE:-/etc/f50pro-data-mode}"
+mode=""
+[ -f "$MODE_PERSIST" ] && mode="$(cat "$MODE_PERSIST" 2>/dev/null || true)"
+case "$mode" in
+    cell_only|wifi_only) ;;
+    *)
+        "$KEY_DISPATCH" reconcile-dual-ipv6 "$INTERFACE" "$ACTION" >/dev/null 2>&1 || true
+        exit 0
+        ;;
+esac
+
+# Exclusive modes only act on ifup/ifupdate
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+
+# Serialize with f50pro-key-dispatch.sh. The dispatcher holds this short lock only
+# around "set default routes -> write /etc/f50pro-data-mode -> strip the old link ->
+# sync resolv", and never waits for netifd/hotplug while holding it, so this wait is
+# bounded and cannot deadlock. The long-lived key-action lock
+# (/run/f50pro-key-action.lock, held through 20 s+ make-before-break waits) is
+# deliberately not used here. Everything run below takes neither lock.
+ROUTE_LOCK="${F50PRO_ROUTE_LOCK_FILE:-/run/f50pro-uplink-route.lock}"
+mkdir -p "$(dirname "$ROUTE_LOCK")" 2>/dev/null || true
+exec 7>"$ROUTE_LOCK"
+if ! flock -w 5 7; then
+    # A cutover is still in its critical section and finishes routes/resolv itself.
+    logger -t f50pro-data-mode "$INTERFACE $ACTION: uplink route lock busy; left to the active cutover" 2>/dev/null || true
+    exit 0
+fi
+
+# Re-read under the lock: a value read before it may already be stale (wifi_only ->
+# cell_only switch committed while this event was queued).
+mode=""
+[ -f "$MODE_PERSIST" ] && mode="$(cat "$MODE_PERSIST" 2>/dev/null || true)"
+
+# Delete only routes that exist. An empty flush still emits netlink traffic that
+# mu300cell-v6.sh's route monitor turns into another netifd update/ifupdate.
+drop_default_route() {
+    [ -n "$(ip "$1" route show default dev "$2" 2>/dev/null)" ] || return 0
+    ip "$1" route flush default dev "$2" 2>/dev/null || true
+}
+
+# accept_ra_defrtr=1 lets an in-flight RS reply or an unsolicited carrier RA
+# re-install "default via fe80::1 proto ra" right after the flush below, so
+# wifi_only turns it off before flushing and cell_only turns it back on.
+IPV6_CONF_DIR="${F50PRO_SYSFS_IPV6_CONF_DIR:-/proc/sys/net/ipv6/conf}"
+set_sipa_ra_defrtr() {
+    for dev in $( { ip -o link show 2>/dev/null | awk -F': ' '/sipa_eth/{print $2}' | sed 's/@.*//'
+        for p in "$IPV6_CONF_DIR"/sipa_eth*; do [ -d "$p" ] && printf '%s\n' "${p##*/}"; done; } | sort -u); do
+        [ -n "$dev" ] || continue
+        [ -w "$IPV6_CONF_DIR/$dev/accept_ra_defrtr" ] || continue
+        { printf '%s\n' "$1" > "$IPV6_CONF_DIR/$dev/accept_ra_defrtr"; } 2>/dev/null || true
+    done
+}
+
+if [ "$mode" = "cell_only" ]; then
+    case "$INTERFACE" in
+        wan|wan6)
+            set_sipa_ra_defrtr 1
+            ;;
+        wwan|wwan6|wwan_6)
+            # Strip both IPv4 and IPv6 default routes on phy0-sta0 so wwan never leaks traffic in cell_only
+            drop_default_route -4 phy0-sta0
+            drop_default_route -6 phy0-sta0
+            ;;
+    esac
+    "$KEY_DISPATCH" sync-resolv wan >/dev/null 2>&1 7>&- || true
+elif [ "$mode" = "wifi_only" ]; then
+    case "$INTERFACE" in
+        wan|wan6)
+            set_sipa_ra_defrtr 0
+            for dev in $(ip -o link show 2>/dev/null | awk -F': ' '/sipa_eth/{print $2}' | sed 's/@.*//'); do
+                [ -n "$dev" ] || continue
+                drop_default_route -4 "$dev"
+                drop_default_route -6 "$dev"
+            done
+            ;;
+    esac
+    "$KEY_DISPATCH" sync-resolv wwan >/dev/null 2>&1 7>&- || true
+fi
+
+flock -u 7 2>/dev/null || true
+exec 7>&-
+exit 0

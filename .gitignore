@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.crt
+*.pem
+*.key
+*.pcap*
+*.log
+*.img
+*.tar*
+*.zip
+.env*
+identity
+devices.json
+service.json
+/private/
+/device-baseline/

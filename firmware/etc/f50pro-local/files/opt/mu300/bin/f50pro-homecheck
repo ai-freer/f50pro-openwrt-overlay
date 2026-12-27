@@ -1,0 +1,119 @@
+#!/usr/bin/python3 -IB
+"""On-demand F50 diagnostics. No response bodies or camera URLs in results."""
+import concurrent.futures as futures
+import json, re, subprocess, sys, time
+
+import ipaddress
+from pathlib import Path
+
+def settings(path):
+    try:
+        obj=json.loads(Path(path).read_text(encoding='utf-8'))
+        if not isinstance(obj,dict): return None
+        host=obj['host']
+        if not isinstance(host,str) or '.' not in host or not re.search('[a-zA-Z]',host) or len(host)>253 or not all(
+            re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?',p)
+            for p in host.split('.')): return None
+        if not isinstance(obj['peer'],str): return None
+        peer=ipaddress.IPv4Address(obj['peer'])
+        if peer not in ipaddress.IPv4Network('100.64.0.0/10'): return None
+        port=obj.get('port',80)
+        if type(port)!=int or not 1<=port<=65535: return None
+        pages=obj.get('pages',['/'])
+        if not isinstance(pages,list) or not 1<=len(pages)<=6: return None
+        if any(not isinstance(p,str) or not re.fullmatch(r'/[a-zA-Z0-9/_-]{0,127}',p) or '//' in p for p in pages):
+            return None
+        return host,str(peer),port,[(str(i),p) for i,p in enumerate(pages,1)]
+    except (OSError,ValueError,KeyError,TypeError): return None
+
+HOST,PEER,PORT,PAGES=settings('/etc/f50app/service.json') or ('','',0,[])
+
+def call(args, seconds=3):
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=seconds)
+        return p.returncode, p.stdout
+    except subprocess.TimeoutExpired:
+        return 124, b''
+    except OSError:
+        return 127, b''
+
+def dns(server):
+    rc, raw = call(['nslookup','-type=A',HOST,server])
+    reply = re.split(rb'(?im)^Name:\s*'+re.escape(HOST.encode())+rb'\.?\s*$',raw,maxsplit=1)
+    ips = set(re.findall(rb'(?m)^Address(?: [0-9]+)?:\s*([0-9.]+)\s*$',reply[-1])) if len(reply)==2 else set()
+    if rc or not ips: return 'dns'
+    return 'ok' if ips == {PEER.encode()} else 'dns_mismatch'
+
+def tunnel(pool):
+    if not HOST: return dict(ok=False,reason='unconfigured',checked_at=int(time.time()))
+    rc, data = call(['tailscale','status','--json'])
+    try: state = json.loads(data) if not rc else {}
+    except ValueError: state = {}
+    r = dict(ok=False, reason='tailscale', tailscale_state=state.get('BackendState','Unavailable'),
+             self_ips=(state.get('Self') or {}).get('TailscaleIPs',[]), checked_at=int(time.time()),
+             service_dns=None, home_exit_ping_ok=False)
+    if r['tailscale_state'] != 'Running': return r
+    route = call(['ip','route','get',PEER],1)
+    if route[0] or not re.search(rb'\bdev tailscale0\b',route[1]):
+        r.update(reason='route')
+        return r
+    local, remote = [pool.submit(dns,x) for x in ('127.0.0.1',PEER)]
+    r['home_exit_ping_ok'] = call(['tailscale','ping','-c','1','--timeout','2s',PEER])[0] == 0
+    a,b = local.result(), remote.result()
+    r.update(local_dns=a, peer_dns=b, service_dns=PEER if a=='ok' else None)
+    # A direct DNS request tests the actual tunnel even with a warm local cache.
+    reason = b if b!='ok' else a
+    if b=='dns' and not r['home_exit_ping_ok']: reason='unreachable'
+    r.update(ok=reason=='ok',reason=reason)
+    return r
+
+REASONS = {'unconfigured':'未配置','tailscale':'未连接','route':'路由异常','dns':'DNS 失败','dns_mismatch':'地址异常',
+           'unreachable':'无响应','http':'HTTP 异常','denied':'拒绝访问','html':'内容异常',
+           'ok':'通','skipped':'未检测','error':'检测失败'}
+
+def page(name,path):
+    # Require a short, nonempty HTML response from the expected peer. No redirects.
+    rc, data = call(['curl','-q','-4','--interface','tailscale0','--noproxy','*','-s',
+                     '--resolve',f'{HOST}:{PORT}:{PEER}','--globoff','--range','0-1023','--max-filesize','1024','--max-time','4',
+                     '-w','\n%{http_code} %{remote_ip} %{content_type}',f'http://{HOST}:{PORT}{path}'],5)
+    content,_,meta = data.rpartition(b'\n')
+    fields = meta.split(None,2)
+    code = fields[0].decode('ascii','ignore') if fields and re.fullmatch(rb'[0-9]{3}',fields[0]) else '000'
+    if code=='000': reason='unreachable'
+    elif len(fields)<2 or fields[1]!=PEER.encode(): reason='dns_mismatch'
+    elif code in ('401','403'): reason='denied'
+    elif code not in ('200','206'): reason='http'
+    elif rc or len(fields)<3 or fields[2].lower().split(b';')[0]!=b'text/html' or not re.search(
+        rb'(?is)^\s*<!doctype\s+html\s*>.*?<html[\s>].*?<title>[^<]+</title>',content): reason='html'
+    else:
+        title=re.search(rb'(?is)<title>([^<]+)</title>',content)[1].decode('utf-8','replace')
+        reason='ok' if title.strip() else 'html'
+    return dict(name=name,ok=reason=='ok',reason=reason,code=code)
+
+def services(pool,channel):
+    total=len(PAGES)
+    if channel.get('local_dns')!='ok':
+        return dict(ok=False,reason='skipped',total=total,passed=0,items=[],text='未检测 · '+REASONS[channel['reason']])
+    jobs=[pool.submit(page,*entry) for entry in PAGES]
+    items=[j.result() for j in jobs]
+    failed=[i for i in items if not i['ok']]
+    count=total-len(failed)
+    text=f'服务 {count}/{total} 页可用'
+    if failed:
+        text+=' · '+ '、'.join(i['name']+' '+REASONS[i['reason']]+(' '+i['code'] if i['reason'] in ('http','denied') else '') for i in failed)
+    return dict(ok=not failed,reason='ok' if not failed else 'partial' if count else 'failed',
+                passed=count,total=total,items=items,text=text)
+
+def report():
+    with futures.ThreadPoolExecutor(max_workers=6) as pool:
+        c=tunnel(pool)
+        c['text']=REASONS[c['reason']]
+        svc=services(pool,c)
+        first=svc['items'][0] if svc['items'] else {}
+        # Preserve the legacy overall verdict for old clients, even on partial failure.
+        reason=c['reason'] if not c['ok'] else next((p['reason'] for p in svc['items'] if not p['ok']),'ok')
+        return dict({k:v for k,v in c.items() if k!='text'},ok=c['ok'] and svc['ok'],reason=reason,service_http_code=first.get('code','000'),
+                    channel=c,services=svc)
+
+if __name__ == '__main__':
+    print(json.dumps(report(),ensure_ascii=False,separators=(',',':')))

@@ -1,0 +1,762 @@
+#!/usr/bin/ucode
+// f50app — 伴侣应用（简洁首页 / Mac / iOS）的汇总接口（rpcd exec 插件）
+// 只读汇总：一次返回当前卡、信号、各卡流量、出口、设备、附加功能、余额缓存。
+// summary 不发 AT 命令：只读现有服务的缓存状态与 sysfs 计数。
+// 写操作只包一层现有接口，护栏仍由原后端执行（mu300-data-sim / f50pro-repeater / f50pro-keys / mu300dash）。
+// 短信查余额默认关闭；按卡位在 /etc/f50app/balance-codes.json 开启，例如：
+//   {"card4":{"enabled":true}}
+//   {"card4":{"enabled":true,"num":"10086","text":"YE"}}
+'use strict';
+import * as fs from 'fs';
+import * as core from '/usr/libexec/unisoc-modem/traffic-core.uc';
+import * as ubus from 'ubus';
+import * as uci from 'uci';
+
+const CARDS_META = '/etc/unisoc-modem/cards/meta.json';
+const POOLS = '/etc/unisoc-modem/cards/pools';
+const APP_DIR = '/etc/f50app';
+const DEVICES_FILE = APP_DIR + '/devices.json';
+const BALANCE_FILE = APP_DIR + '/balance.json';
+const BALANCE_STATE_FILE = APP_DIR + '/balance-state.json';
+const BALANCE_CODES_FILE = APP_DIR + '/balance-codes.json';
+const NETCHECK = '/opt/mu300/bin/f50pro-netcheck';
+const ROUTE_MODES = ['cell_first', 'wifi_first', 'cell_only', 'wifi_only'];
+const PLMN = {
+	'46000': '中国移动', '46002': '中国移动', '46004': '中国移动', '46007': '中国移动', '46008': '中国移动',
+	'46001': '中国联通', '46006': '中国联通', '46009': '中国联通',
+	'46003': '中国电信', '46005': '中国电信', '46011': '中国电信', '46015': '中国广电'
+};
+const DEFAULT_BALANCE_CODES = {
+	'中国联通': { num: '10010', text: 'CXHF' },
+	'中国电信': { num: '10001', text: '102' },
+	'中国移动': { num: '10086', text: 'YE' }
+};
+
+let bus = null;
+function call(obj, method, args, timeout) {
+	if (!bus) bus = ubus.connect(null, timeout ?? 15);
+	if (!bus) return null;
+	let r = bus.call(obj, method, args ?? {});
+	return type(r) == 'object' ? r : null;
+}
+function read_json(path) {
+	let t = fs.readfile(path);
+	if (t == null) return null;
+	try { return json(t); } catch (e) { return null; }
+}
+function getpid() {
+	let s = fs.readlink('/proc/self');
+	return match(s || '', /^[0-9]+$/) ? s : '0';
+}
+function write_json_atomic(path, obj) {
+	fs.mkdir(APP_DIR, 448); // 0700
+	let tmp = path + '.tmp.' + getpid();
+	let data = sprintf('%J\n', obj);
+	if (fs.writefile(tmp, data) != length(data)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	fs.chmod(tmp, 384); // 0600
+	if (!fs.rename(tmp, path)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
+}
+function num(v) { return type(v) == 'int' || type(v) == 'double' ? v : null; }
+function readnum(path) {
+	let t = trim(fs.readfile(path) || '');
+	return match(t, /^[0-9]+$/) ? int(t) : null;
+}
+
+function interp(v, pts) {
+	if (v == null) return null;
+	for (let i = 0; i < length(pts) - 1; i++)
+		if (v <= pts[i][0])
+			return pts[i][1] + (v - pts[i][0]) * (pts[i + 1][1] - pts[i][1]) / (pts[i + 1][0] - pts[i][0]);
+	return pts[length(pts) - 1][1];
+}
+// 与 mu300/common.js 的 qLabel / qScore 保持同一套阈值
+function quality(rsrp, rsrq, sinr) {
+	let label = '未知';
+	if (rsrp != null) label = rsrp >= -90 ? '优秀' : rsrp >= -100 ? '良好' : rsrp >= -110 ? '一般' : '较差';
+	else if (sinr != null) label = sinr >= 20 ? '优秀' : sinr >= 13 ? '良好' : sinr >= 0 ? '一般' : '较差';
+	else if (rsrq != null) label = rsrq >= -8 ? '优秀' : rsrq >= -11 ? '良好' : rsrq >= -14 ? '一般' : '较差';
+	let parts = [
+		[interp(rsrp, [[-120, 0], [-110, 3.5], [-100, 6.5], [-90, 8.5], [-80, 10]]), 0.40],
+		[interp(rsrq, [[-20, 0], [-14, 3.5], [-11, 6.5], [-8, 8.5], [-3, 10]]), 0.25],
+		[interp(sinr, [[-5, 0], [0, 3.5], [13, 6.5], [20, 8.5], [30, 10]]), 0.35]
+	];
+	let sum = 0, w = 0;
+	for (let p in parts) if (p[0] != null) { sum += p[0] * p[1]; w += p[1]; }
+	let score = w ? sum / w : null;
+	let bars = score == null ? 0 : score >= 8.5 ? 4 : score >= 6.5 ? 3 : score >= 3.5 ? 2 : 1;
+	return { label, bars, score: score == null ? null : int(score * 10 + 0.5) / 10.0 };
+}
+
+// 物理卡位名称，与 mu300/sim-core.js cardShortName 一致（F50 Pro board 6：1/2 内置 eSIM，4/3 外置插拔卡）
+function position_label(phys, cid) {
+	if (phys?.model == 'f50pro') {
+		if (cid == 4) return '外置卡 1';
+		if (cid == 3) return '外置卡 2';
+		if (phys.board_id == 6) return '内置卡 ' + cid;
+		return '内置卡 ' + (cid + 1);
+	}
+	return cid == 3 ? '外置卡 1' : '内置卡 ' + (cid + 1);
+}
+
+// 逻辑通道（与 sim-core.js slotForCard 一致）：board 6 上 2/3 走通道 0，1/4 走通道 1；同通道两张卡互斥
+function channel_of(phys, cid) {
+	if (phys?.model == 'f50pro' && phys.board_id == 6) return (cid == 2 || cid == 3) ? 0 : 1;
+	return (cid == 0 || cid == 3) ? 0 : 1;
+}
+function peer_of(phys, cid) {
+	for (let c in (phys?.cards || [1, 2, 3, 4])) if (c != cid && channel_of(phys, c) == channel_of(phys, cid)) return c;
+	return null;
+}
+
+function traffic_view(t) {
+	if (type(t) != 'object') return null;
+	return {
+		plan_name: t.plan_name || '',
+		has_plan: (t.monthly_limit ?? 0) > 0,
+		monthly_limit: t.monthly_limit ?? 0,
+		daily_limit: t.daily_limit ?? 0,
+		today_used: t.today_used ?? null,
+		cycle_used: t.cycle_used ?? null,
+		remaining: t.remaining,
+		daily_remaining: t.daily_remaining,
+		cycle_start: t.cycle_start || null,
+		cycle_end: t.cycle_end || null,
+		over_limit: !!t.over_limit,
+		daily_over_limit: !!t.daily_over_limit,
+		quota_blocked: !!t.quota_blocked,
+		storage_error: !!t.storage_error,
+		live: true
+	};
+}
+function pool_view(pool) {
+	// The same reset day, offset and RX/TX mode as the live traffic daemon.
+	let db = read_json(POOLS + '/' + pool + '.json');
+	if (!db || db.version != 1) return null;
+	try {
+		db.config = core.config(db.config);
+		let v = traffic_view(core.status(db, time()));
+		v.live = false;
+		v.reset_day = db.config.reset_day;
+		return v;
+	} catch (e) { return null; }
+}
+
+function mask_mac(mac) {
+	mac = lc('' + (mac || ''));
+	return length(mac) == 17 ? '…' + substr(mac, 12) : '';
+}
+
+function sanitize_name(s) {
+	s = '' + (s ?? '');
+	// 去除控制字符（0x00–0x1F、0x7F）和 SwiftBar 分隔符 |（ucode POSIX ERE 不支持 \x00）
+	let out = '';
+	let len = length(s);
+	for (let i = 0; i < len; i++) {
+		let b = ord(s, i);
+		if (b < 32 || b == 127 || b == 124) continue;
+		out += chr(b);
+	}
+	s = trim(out);
+	// 按 UTF-8 字符截断至最多 32 字符，且总字节不超过 96
+	if (length(s) > 96) {
+		let cut = 96;
+		while (cut > 0 && (ord(s, cut) & 0xC0) == 0x80) cut--;
+		s = substr(s, 0, cut);
+	}
+	let chars = match(s, /./g);
+	if (chars && length(chars) > 32) s = join('', slice(chars, 0, 32));
+	return trim(s);
+}
+
+function parse_balance_amount(text) {
+	if (type(text) != 'string') return null;
+	let m = match(text, /(可用余额|账户余额|当前余额|话费余额|余额)[^0-9-]{0,12}(-?[0-9]+(\.[0-9]+)?)\s*元/);
+	if (!m) return null;
+	let v = +m[2];
+	return (v == v) ? v : null;
+}
+
+function norm_digits(s) {
+	return replace('' + (s ?? ''), /[^0-9]/g, '');
+}
+function peer_matches(peer, target) {
+	let p = norm_digits(peer), t = norm_digits(target);
+	if (!p || !t) return false;
+	if (p == t) return true;
+	if (substr(p, 0, 2) == '86' && substr(p, 2) == t) return true;
+	if (index(p, t) == 0) return true; // 兼容 10010xxx 子号
+	if (substr(p, 0, 2) == '86' && index(substr(p, 2), t) == 0) return true;
+	if (length(t) >= 5 && length(p) >= length(t) && substr(p, length(p) - length(t)) == t) return true;
+	return false;
+}
+
+function get_balance_code(card, operator_name) {
+	let over = read_json(BALANCE_CODES_FILE) || {};
+	let c = over['card' + card];
+	if (type(c) != 'object' || c.enabled !== true) return null;
+	if (c.num && c.text) return { num: '' + c.num, text: '' + c.text };
+	if (operator_name && type(over[operator_name]) == 'object' && over[operator_name].num && over[operator_name].text)
+		return { num: '' + over[operator_name].num, text: '' + over[operator_name].text };
+	if (operator_name && DEFAULT_BALANCE_CODES[operator_name]) return DEFAULT_BALANCE_CODES[operator_name];
+	return null;
+}
+
+function balance_cache_view(card) {
+	let b = read_json(BALANCE_FILE) || {};
+	let entry = b['' + card];
+	if (type(entry) != 'object' || num(entry.amount) == null) return null;
+	return { amount: entry.amount, at: entry.at ?? null };
+}
+
+function truncate_utf8(s, max_chars) {
+	s = trim(replace('' + (s ?? ''), /\s+/g, ' '));
+	let chars = match(s, /./g);
+	if (chars && length(chars) > max_chars) return join('', slice(chars, 0, max_chars)) + '…';
+	return s;
+}
+
+function is_trusted_owner(o) {
+	return o == 'me' || o == 'trusted' || o == 'family';
+}
+
+function is_usb_protected_mac(mac) {
+	mac = lc(trim('' + (mac ?? '')));
+	for (let mode in ['ncm', 'ecm', 'rndis']) {
+		let addr = lc(trim(fs.readfile('/sys/kernel/config/usb_gadget/u30pro/functions/' + mode + '.usb0/host_addr') || ''));
+		if (addr != '' && addr == mac) return true;
+	}
+	let cur = uci.cursor();
+	for (let sec in ['mac_usb_ncm', 'mu300_usb']) {
+		let val = cur.get('dhcp', sec, 'mac');
+		let arr = type(val) == 'array' ? val : (val ? split('' + val, ' ') : []);
+		for (let m in arr) {
+			if (lc(trim('' + m)) == mac) return true;
+		}
+	}
+	let p = fs.popen('bridge fdb show br br-lan dev usb0 2>/dev/null', 'r');
+	if (p) {
+		for (let line in split(p.read('all') || '', '\n')) {
+			if (index(line, 'permanent') >= 0) continue;
+			let m = match(line, /^([0-9a-fA-F:]{17})([ \t]|$)/);
+			if (m && lc(m[1]) == mac) { p.close(); return true; }
+		}
+		p.close();
+	}
+	return false;
+}
+
+function clients(info) {
+	let out = [], seen = {};
+	let profiles = read_json(DEVICES_FILE) || {};
+	let static_names = {};
+	let cur = uci.cursor();
+	cur.foreach('dhcp', 'host', function(sec) {
+		let hname = (sec.name && sec.name != '*') ? trim('' + sec.name) : '';
+		if (!hname) return;
+		let macs = type(sec.mac) == 'array' ? sec.mac : (sec.mac ? [sec.mac] : []);
+		for (let m in macs) {
+			let k = lc(trim('' + m));
+			if (match(k, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) static_names[k] = hname;
+		}
+	});
+	let wifi = {};
+	for (let c in (info?.wifi?.clients || [])) wifi[lc(c.mac || '')] = c;
+	let names = {};
+	for (let l in (info?.lan?.list || [])) if (l.mac) names[lc(l.mac)] = { host: l.host || l.hostname || '', ip: l.ip || l.ipaddr || '' };
+	// 局域网邻居：覆盖静态地址的 USB 网卡（如 Mac NCM），不只依赖 DHCP 租约
+	let p = fs.popen('ip -4 neigh show dev br-lan 2>/dev/null', 'r');
+	let neigh = [];
+	if (p) {
+		for (let line in split(p.read('all') || '', '\n')) {
+			let m = match(line, /^([0-9.]+) lladdr ([0-9a-f:]{17}) (REACHABLE|STALE|DELAY|PROBE)/);
+			if (m) push(neigh, { ip: m[1], mac: m[2], state: m[3] });
+		}
+		p.close();
+	}
+	function add(mac, ip, state) {
+		mac = lc(mac || '');
+		if (!mac || seen[mac]) return;
+		seen[mac] = true;
+		let w = wifi[mac], n = names[mac] || {}, prof = profiles[mac] || {};
+		let pname = (type(prof.name) == 'string' && trim(prof.name) != '') ? trim(prof.name) : '';
+		let wname = (w?.host && w.host != '*') ? trim('' + w.host) : '';
+		let lname = (n.host && n.host != '*') ? trim('' + n.host) : '';
+		let sname = static_names[mac] || '';
+		let host = pname || wname || lname || sname;
+		// A missing Wi-Fi sample is not evidence of a USB connection.
+		let is_usb = !w && is_usb_protected_mac(mac);
+		let owner = (is_usb || is_trusted_owner(prof.owner)) ? 'me' : 'guest';
+		push(out, {
+			id: mask_mac(mac),
+			mac: mac,
+			owner: owner,
+			name: host || (is_usb ? 'USB 连接的设备' : '未命名设备'),
+			ip: ip || w?.ip || n.ip || '',
+			via: w ? 'wifi' : (is_usb ? 'usb' : 'unknown'),
+			signal: w ? num(w.signal) : null,
+			rate: w ? (w.rx || w.tx || null) : null,
+			active: w ? true : state == 'REACHABLE'
+		});
+	}
+	for (let mac, w in wifi) add(mac, w.ip, 'REACHABLE');
+	for (let n in neigh) add(n.mac, n.ip, n.state);
+	return out;
+}
+
+function pidof(name) {
+	let p = fs.popen('pidof ' + name + ' 2>/dev/null', 'r');
+	let r = p ? trim(p.read('all') || '') : '';
+	if (p) p.close();
+	return r != '';
+}
+
+// Only netcheck starts video. Normal summary polling reads a short-lived result.
+function camera_result() {
+	let r = read_json('/tmp/f50pro-camera/state.json');
+	if (!r || !r.id || !r.ts || time() < r.ts || time() - r.ts > 600) return null;
+	if (!r.done && time() - r.ts > 30) {
+		for (let k in ['first','second']) {
+			if (r[k]?.reason == 'pending') r[k] = { ok:false, reason:'timeout', text:'连接超时' };
+		}
+		r.done = true;
+	}
+	return r;
+}
+
+function summary() {
+	let now = time();
+	let phys = call('mu300dash', 'physical_sim_get', {}) || {};
+	let rep = call('f50pro-repeater', 'status', {}) || {};
+	let c = uci.cursor();
+	let data_slot = int(c.get('unisoc_modem', 'main', 'data_sim') || '0');
+	for (let slot in [0, 1]) if (phys.active_card != null && phys.logical_cards?.[slot] == phys.active_card) data_slot = slot;
+	let st = call('mu300status', 'status', { slot: '' + data_slot }) || {};
+	let info = st.info || {};
+	let sig = st.sig?.sig || st.cell?.sig || {};
+	let reg = st.cell?.reg5g?.stat == 1 || st.cell?.reg5g?.stat == 5 ? st.cell.reg5g : (st.cell?.reg || {});
+	let plmn = '' + (st.cell?.operator?.plmn || '');
+	let rat = st.cell?.sig_src == 'nr' ? '5G' : st.cell?.sig_src == 'lte' ? '4G' : (sig.band ? '4G' : '');
+	let q = quality(num(sig.rsrp), num(sig.rsrq), num(sig.sinr));
+
+	let logical = phys.logical_cards || [];
+	let active_card = phys.active_card ?? null;
+	let aliases = phys.aliases || {};
+	let meta = read_json(CARDS_META) || {};
+	let pool_map = meta.pool_map || {};
+	let cache = rep.keys?.sim_cache || {};
+	let vw_prot = cache.vowifi_protected_cards || [];
+
+	// 两个通道的实时账本（活动槽优先，避免备用槽覆盖或未同步时串账）
+	let ledgers = {};
+	for (let s in [0, 1]) {
+		let t = call('unisoc.traffic', 'get', { slot: s })?.status;
+		if (!t && s == data_slot) t = info.traffic;
+		if (t && t.available && !t.storage_error) ledgers['' + s] = traffic_view(t);
+	}
+	let slot_of_pool = {};
+	for (let s in [1 - data_slot, data_slot])
+		if (logical[s] != null && ledgers['' + s] && (!meta.slot_cards || ('' + logical[s]) == meta.slot_cards?.['' + s]))
+			slot_of_pool[pool_map['' + logical[s]] || ('card' + logical[s])] = '' + s;
+
+	let cards = [];
+	for (let cid in (phys.cards || [1, 2, 3, 4])) {
+		let det = cache.details?.['' + cid] || {};
+		let slot = null;
+		for (let s in [0, 1]) if (logical[s] == cid) slot = s;
+		let pool = pool_map['' + cid] || ('card' + cid);
+		let ps = slot_of_pool[pool];
+		let usage = ps != null ? ledgers[ps] : pool_view(pool);
+		let shared = 0;
+		for (let k, v in pool_map) if (v == pool) shared++;
+		let op_name = PLMN['' + (det.operator || '')] || det.spn || '';
+		let bcode = get_balance_code(cid, op_name);
+		push(cards, {
+			card: cid,
+			name: aliases['' + cid] || position_label(phys, cid),
+			position: position_label(phys, cid),
+			channel: channel_of(phys, cid) == 1 ? 1 : 2,  // 与运行看板一致：逻辑槽 1 = SIM 1 通道
+			peer: peer_of(phys, cid),
+			empty: det.status == 'no_sim',
+			external: cid == 3 || cid == 4,
+			slot: slot,
+			mounted: slot != null,
+			active: cid == active_card,
+			valid: det.valid === true ? true : det.valid === false ? false : null,
+			status: det.status || null,
+			last_probe: det.last_probe || det.status || null,
+			operator: op_name,
+			vowifi_protected: index(vw_prot, cid) >= 0,
+			pool: pool,
+			pool_shared: shared > 1,
+			usage: (det.status == 'no_sim' && slot == null) ? null : usage,
+			balance: balance_cache_view(cid),
+			balance_code: bcode
+		});
+	}
+
+	let sta = rep.sta || {};
+	let def_dev = rep.default_route?.dev || '';
+	let uplink_kind = def_dev == '' ? 'none' : (match(def_dev, /sta|wwan/) ? 'wifi' : 'cell');
+	let hottest = num(info.temps?.hottest);
+	let board_t = num(info.temps?.board);
+	let chip_t = num(info.temps?.soc) ?? hottest;
+	let b_lvl = board_t == null ? 'normal' : board_t >= 68 ? 'hot' : board_t >= 60 ? 'warm' : 'normal';
+	let c_lvl = chip_t == null ? 'normal' : chip_t >= 92 ? 'hot' : chip_t >= 85 ? 'warm' : 'normal';
+	let t_lvl = (b_lvl == 'hot' || c_lvl == 'hot') ? 'hot' : (b_lvl == 'warm' || c_lvl == 'warm') ? 'warm' : (board_t == null && chip_t == null ? 'unknown' : 'normal');
+	let alert_src = b_lvl == 'hot' || (c_lvl != 'hot' && (b_lvl == 'warm' || chip_t == null)) ? 'board' : 'chip';
+	let alert_temp = alert_src == 'board' ? board_t : chip_t;
+	// Match counters to the selected default route. The cellular WAN stays up in standby.
+	let wan_dev = match(def_dev, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/) ? def_dev : '';
+
+	return {
+		ok: 1,
+		v: 1,
+		ts: now,
+		day_key: core.day_key(now),
+		camera: camera_result(),
+		uptime: info.uptime ?? null,
+		temp: { hottest, board: board_t, chip: chip_t, level: t_lvl, alert_src, alert_temp },
+		uplink: {
+			kind: uplink_kind,
+			mode: rep.route_mode || null,
+			wan_up: !!info.wan?.up,
+			wifi: { connected: !!sta.connected, ssid: sta.ssid || '', signal: num(sta.signal) },
+			counters: { device: wan_dev, rx: readnum('/sys/class/net/' + wan_dev + '/statistics/rx_bytes'),
+				tx: readnum('/sys/class/net/' + wan_dev + '/statistics/tx_bytes'), ts: now }
+		},
+		active: {
+			card: active_card,
+			name: aliases['' + active_card] || '',
+			position: active_card != null ? position_label(phys, active_card) : '',
+			slot: data_slot,
+			network: PLMN[plmn] || (plmn ? plmn : ''),
+			roaming: plmn != '' && substr(plmn, 0, 3) != '460' || reg.stat == 5,
+			registered: reg.stat == 1 || reg.stat == 5,
+			rat: rat,
+			band: sig.band ?? null,
+			rsrp: num(sig.rsrp), rsrq: num(sig.rsrq), sinr: num(sig.sinr),
+			quality: q.label, bars: q.bars, score: q.score,
+			sig_age: st.sig_age ?? null
+		},
+		cards: cards,
+		wifi_ap: { ssid: rep.ap?.ssid || info.wifi?.ssid || '', band: rep.ap?.band || info.wifi?.band || '', up: !!info.wifi?.up },
+		clients: clients(info),
+		policy_pending: fs.stat('/var/run/f50pro-security.pending') != null,
+		services: {
+			tailscale: { running: pidof('tailscaled') },
+			openclash: { enabled: c.get('openclash', 'config', 'enable') == '1', running: pidof('clash') || pidof('clash_meta') }
+		},
+		busy: { probe: !!rep.keys?.probe_running, switching: fs.stat('/run/unisoc-data-sim-switch') != null },
+		vowifi_installed: fs.stat('/usr/libexec/rpcd/f50pro-vowifi') != null || fs.stat('/usr/share/rpcd/ucode/f50pro-vowifi.uc') != null
+	};
+}
+
+function device_set(args) {
+	let mac = lc(trim('' + (args.mac ?? '')));
+	if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) return { ok: 0, error: 'invalid_mac' };
+	let owner = trim('' + (args.owner ?? ''));
+	if (owner != 'keep' && owner != '' && !is_trusted_owner(owner) && owner != 'guest') return { ok: 0, error: 'invalid_owner' };
+	if (owner == 'guest' && is_usb_protected_mac(mac)) return { ok: 0, error: 'usb_cannot_be_guest' };
+	// rpcd exec handles one request per process. Keep this descriptor until exit.
+	let lock = fs.open('/var/run/f50pro-devices.lock', 'ae', 384);
+	if (!lock || !lock.lock('xn')) return { ok: 0, error: 'device_busy' };
+	// A previous RPC may have timed out while its child was still syncing.
+	let child = fs.open('/var/run/f50pro-security.lock', 'ae', 384);
+	if (!child || !child.lock('xn')) return { ok: 0, error: 'device_busy' };
+	child.close();
+	let name = sanitize_name(args.name ?? '');
+	let profiles = read_json(DEVICES_FILE);
+	if (type(profiles) != 'object') return { ok: 0, error: 'profiles_unavailable' };
+	let rename_only = owner == 'keep' || owner == '';
+	let trusted = rename_only ? is_trusted_owner(profiles[mac]?.owner) : is_trusted_owner(owner);
+	if (!trusted && name == '') {
+		delete profiles[mac];
+	} else if (!trusted) {
+		profiles[mac] = { name: name };
+	} else {
+		profiles[mac] = { owner: 'me' };
+		if (name != '') profiles[mac].name = name;
+	}
+	let pending = '/var/run/f50pro-security.pending';
+	if (!rename_only && fs.writefile(pending, '1') != 1) return { ok: 0, error: 'storage_failed' };
+	if (!write_json_atomic(DEVICES_FILE, profiles)) return { ok: 0, error: 'storage_failed' };
+	if (rename_only && !fs.stat(pending)) return { ok: 1 };
+	// Keep the requested policy on failure, especially a revocation. Never
+	// roll it back to a grant. Success requires the synchronizer's readback.
+	for (let attempt in [0, 1]) {
+		let p = fs.popen('/opt/mu300/bin/f50pro-security-sync --rpc-locked >/dev/null 2>&1', 'r');
+		if (p && p.close() === 0 && !fs.stat(pending)) return { ok: 1, verified: true };
+	}
+	return { ok: 0, error: 'policy_pending', saved: true };
+}
+
+function history(args) {
+	let phys = call('mu300dash', 'physical_sim_get', {}) || {};
+	let cid = int(args.card ?? 0);
+	if (cid <= 0) cid = int(phys.active_card ?? 0);
+	if (cid < 1 || cid > 4) return { ok: 0, error: 'invalid_card' };
+	let unavailable = { ok: 0, card: cid, error: 'ledger_unavailable' };
+	let busy = () => fs.stat('/run/unisoc-data-sim-switch') || fs.stat('/run/f50pro-card-profile.stopped') ||
+		fs.stat('/etc/unisoc-modem/cards/switch-journal.json');
+	if (busy() || !phys.ready) return unavailable;
+	let logical = phys.logical_cards || [];
+	let aliases = phys.aliases || {};
+	let meta = read_json(CARDS_META) || {};
+	let pool = meta.pool_map?.['' + cid];
+	if (!pool || pool != (cid <= 2 ? 'builtin_pool' : 'card' + cid)) return unavailable;
+	let rep = call('f50pro-repeater', 'status', {}) || {};
+	if (rep.keys?.probe_running) return unavailable;
+	let det = rep.keys?.sim_cache?.details?.['' + cid] || {};
+	if (det.status == 'no_sim' && index(logical, cid) < 0) return { ok: 0, card: cid, error: 'empty_slot' };
+
+	// Both tabs read one ledger. Never substitute the standby slot or stale disk data on a live read failure.
+	let slot = null;
+	if (index(logical, phys.active_card) < 0) return unavailable;
+	for (let s in [0, 1]) {
+		let card = logical[s];
+		if (!card || meta.slot_cards?.['' + s] != '' + card ||
+		    meta.pool_map?.['' + card] != (card <= 2 ? 'builtin_pool' : 'card' + card)) return unavailable;
+		if (meta.pool_map['' + card] == pool && (slot == null || card == phys.active_card)) slot = s;
+	}
+
+	let tr;
+	if (slot != null) {
+		tr = call('unisoc.traffic', 'get', { slot: slot });
+		if (!tr || tr.error || tr.status?.storage_error || tr.status?.available === false ||
+		    type(tr.days) != 'array') return unavailable;
+	} else {
+		let db = read_json(POOLS + '/' + pool + '.json');
+		if (!db || db.version != 1 || type(db.days) != 'object' || type(db.config) != 'object') return unavailable;
+		tr = { config: db.config, days: [], months: [] };
+		for (let date, row in db.days) push(tr.days, { date, rx: row?.rx, tx: row?.tx });
+		for (let date, row in (db.months || {})) push(tr.months, { date, rx: row?.rx, tx: row?.tx });
+	}
+	// A switch may have completed while ubus was returning the counters.
+	let after = call('mu300dash', 'physical_sim_get', {}) || {};
+	let current = read_json(CARDS_META) || {};
+	if (busy() || !after.ready || after.active_card != phys.active_card || current.pool_map?.['' + cid] != pool) return unavailable;
+	for (let s in [0, 1]) {
+		if (after.logical_cards?.[s] != logical[s] || current.slot_cards?.['' + s] != '' + logical[s]) return unavailable;
+	}
+	let series = (rows, limit) => {
+		let values = [];
+		for (let r in rows) {
+			if (!r?.date || num(r.rx) == null || num(r.tx) == null || r.rx < 0 || r.tx < 0) continue;
+			push(values, { date: r.date, rx: r.rx, tx: r.tx, total: r.rx + r.tx });
+		}
+		values = sort(values, (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+		return length(values) > limit ? slice(values, length(values) - limit) : values;
+	};
+	let days = series(tr.days, 31);
+	if (!length(days)) return unavailable;
+	return {
+		ok: 1,
+		card: cid,
+		pool,
+		day_key: core.day_key(time()),
+		name: aliases['' + cid] || position_label(phys, cid),
+		position: position_label(phys, cid),
+		days,
+		months: series(type(tr.months) == 'array' ? tr.months : [], 12),
+		daily_limit: (tr.config?.daily_gb ?? 0) * 1000000000,
+		monthly_limit: (tr.config?.monthly_gb ?? 0) * 1000000000
+	};
+}
+
+function balance_query(args) {
+	let cid = int(args.card ?? 0);
+	if (cid < 1 || cid > 4) return { ok: 0, error: 'invalid_card' };
+	let phys = call('mu300dash', 'physical_sim_get', {}) || {};
+	let logical = phys.logical_cards || [];
+	let slot = null;
+	for (let s in [0, 1]) if (logical[s] == cid) slot = s;
+	if (slot == null) return { ok: 0, error: 'card_not_mounted' };
+	let rep = call('f50pro-repeater', 'status', {}) || {};
+	let det = rep.keys?.sim_cache?.details?.['' + cid] || {};
+	let op_name = PLMN['' + (det.operator || '')] || det.spn || '';
+	let code = get_balance_code(cid, op_name);
+	if (!code) return { ok: 0, error: 'balance_disabled' };
+
+	// 发送前记录已有短信 ID，避免时间格式差异导致漏匹配或误匹配旧短信
+	let before = call('mu300dash', 'sms_list', { slot: '' + slot, page: '1' }, 25) || {};
+	let seen_ids = [];
+	for (let m in (before.msgs || [])) if (m.id != null) push(seen_ids, '' + m.id);
+
+	let sr = call('mu300dash', 'sms_send', { num: code.num, text: code.text, slot: '' + slot, channel: 'auto' }, 25);
+	if (!sr || !sr.ok) return { ok: 0, error: (sr && sr.error) ? sr.error : 'sms_send_failed' };
+
+	let state = read_json(BALANCE_STATE_FILE) || {};
+	state['' + cid] = { card: cid, num: code.num, text: code.text, slot: slot, sent_at: time(), seen_ids: seen_ids };
+	write_json_atomic(BALANCE_STATE_FILE, state);
+	return { ok: 1, num: code.num, text: code.text };
+}
+
+function balance_get(args) {
+	let cid = int(args.card ?? 0);
+	if (cid < 1 || cid > 4) return { ok: 0, error: 'invalid_card' };
+	let cached = balance_cache_view(cid);
+	let state = read_json(BALANCE_STATE_FILE) || {};
+	let st = state['' + cid];
+	if (type(st) != 'object' || !st.sent_at) return { ok: 1, status: 'idle', cached };
+
+	let age = time() - st.sent_at;
+	let slot = st.slot;
+	if (slot == null) {
+		delete state['' + cid];
+		write_json_atomic(BALANCE_STATE_FILE, state);
+		return { ok: 1, status: 'idle', cached };
+	}
+
+	if (age >= 2) {
+		let job = call('mu300dash', 'sms_job', { slot: '' + slot }, 10);
+		if (job && job.done == 1 && job.running != 1 && job.ok == 0) {
+			let raw_err = '' + (job.error ?? '');
+			let m = match(raw_err, /\+CM[SE] ERROR:\s*\d+/i);
+			let err_msg = '';
+			if (m) {
+				err_msg = m[0];
+			} else {
+				let parts = split(raw_err, '\n');
+				for (let i = length(parts) - 1; i >= 0; i--) {
+					let ln = trim(parts[i]);
+					if (ln != '') { err_msg = ln; break; }
+				}
+				err_msg = replace(err_msg, /^mu300-sms:\s*submit failed:\s*/i, '');
+				err_msg = truncate_utf8(err_msg, 80);
+			}
+			delete state['' + cid];
+			write_json_atomic(BALANCE_STATE_FILE, state);
+			return { ok: 1, status: 'send_failed', error: err_msg || 'submit_failed', cached };
+		}
+	}
+
+	call('mu300dash', 'sms_sync', { slot: '' + slot }, 10);
+	let lst = call('mu300dash', 'sms_list', { slot: '' + slot, page: '1' }, 25) || {};
+	let seen = st.seen_ids || [];
+	let match_msg = null;
+	for (let m in (lst.msgs || [])) {
+		if (m.dir != 'mt') continue;
+		if (index(seen, '' + m.id) >= 0) continue;
+		if (!peer_matches(m.peer, st.num)) continue;
+		match_msg = m;
+		break;
+	}
+	if (match_msg) {
+		let full_text = '' + (match_msg.preview || '');
+		let shown = call('mu300dash', 'sms_show', { id: '' + match_msg.id, slot: '' + slot }, 15);
+		if (shown && shown.ok && shown.text) full_text = '' + shown.text;
+		let amt = parse_balance_amount(full_text);
+		let snippet = truncate_utf8(full_text, 140);
+		delete state['' + cid];
+		write_json_atomic(BALANCE_STATE_FILE, state);
+		if (amt != null) {
+			let b = read_json(BALANCE_FILE) || {};
+			b['' + cid] = { amount: amt, text: snippet, at: time(), num: st.num };
+			write_json_atomic(BALANCE_FILE, b);
+			return { ok: 1, status: 'ok', amount: amt, at: b['' + cid].at, text: snippet, cached: { amount: amt, at: b['' + cid].at } };
+		}
+		return { ok: 1, status: 'unparsed', text: truncate_utf8(full_text, 80), cached };
+	}
+	if (age >= 150) {
+		delete state['' + cid];
+		write_json_atomic(BALANCE_STATE_FILE, state);
+		return { ok: 1, status: 'no_reply', cached };
+	}
+	return { ok: 1, status: 'waiting', elapsed: age, num: st.num, cached };
+}
+
+function switch_card(args) {
+	let cid = int(args.card ?? 0);
+	if (cid < 1 || cid > 4) return { ok: 0, error: 'invalid_card' };
+	let phys = call('mu300dash', 'physical_sim_get', {}) || {};
+	if (!phys.supported || !phys.ready) return { ok: 0, error: 'sim_map_not_ready' };
+	if (phys.active_card == cid) return { ok: 1, already: true };
+	let rep = call('f50pro-repeater', 'status', {}) || {};
+	let cache = rep.keys?.sim_cache || {};
+	let mounted = index(phys.logical_cards || [], cid) >= 0;
+	let det = cache.details?.['' + cid];
+	if (!mounted && det?.valid !== true) return { ok: 0, error: 'card_not_verified' };
+	if (mounted && det?.valid === false) return { ok: 0, error: 'card_invalid' };
+	if (index(cache.vowifi_protected_cards || [], cid) >= 0) return { ok: 0, error: 'vowifi_protected' };
+	let model = phys.model == 'f50pro' ? 'f50pro' : phys.model == 'u30pro' ? 'u30pro' : 'v50';
+	return call('mu300dash', 'data_sim_set', { target: model + '-card-' + cid }, 25) || { ok: 0, error: 'no_response' };
+}
+
+function camera_start() {
+	let p = fs.popen('timeout 3 /opt/mu300/bin/f50pro-camera start 2>/dev/null', 'r');
+	if (p) {
+		let raw = p.read('all');
+		p.close();
+		try { let r = json(raw); if (r?.id) return r; } catch (e) {}
+	}
+	let error = { ok:false, reason:'error', text:'检测失败' };
+	return { done:true, first:error, second:error };
+}
+
+function netcheck() {
+	let p = fs.popen(NETCHECK + ' --json 2>/dev/null', 'r');
+	if (!p) return { ok: 0, error: 'netcheck_unavailable' };
+	let out = p.read('all') || '';
+	p.close();
+	try {
+		let j = json(out);
+		j.ok = 1; j.ts = time(); return j;
+	}
+	catch (e) { return { ok: 0, error: 'netcheck_failed' }; }
+}
+
+function cameracheck() {
+	let job = camera_start();
+	let last = camera_result();
+	let cam = (!job.done && last && last.id == job.id) ? last : job;
+	return { ok: 1, ts: time(), camera: cam };
+}
+
+const methods = {
+	summary: { args: {}, call: (a) => summary() },
+	history: { args: { card: 0 }, call: (a) => history(a) },
+	balance_get: { args: { card: 0 }, call: (a) => balance_get(a) },
+	balance_query: { args: { card: 0 }, call: (a) => balance_query(a) },
+	device_set: { args: { mac: '', name: '', owner: '' }, call: (a) => device_set(a) },
+	switch_card: { args: { card: 0 }, call: (a) => switch_card(a) },
+	switch_status: { args: { id: '' }, call: (a) => call('mu300dash', 'data_sim_status', { id: '' + (a.id || '') }) || { ok: 0, error: 'no_response' } },
+	route_mode: { args: { mode: '' }, call: (a) => index(ROUTE_MODES, a.mode) < 0
+		? { ok: 0, error: 'invalid_mode' }
+		: (call('f50pro-repeater', 'route_mode', { mode: a.mode }, 25) || { ok: 0, error: 'no_response' }) },
+	service: { args: { name: '', on: false }, call: (a) => (a.name != 'tailscale' && a.name != 'openclash')
+		? { ok: 0, error: 'invalid_service' }
+		: (call('f50pro-keys', 'run_action', { action: a.name + (a.on ? '_on' : '_off') }) || { ok: 0, error: 'no_response' }) },
+	netcheck: { args: {}, call: (a) => netcheck() },
+	cameracheck: { args: {}, call: (a) => cameracheck() }
+};
+
+let mode = ARGV[0] || '';
+if (mode == 'list') {
+	let l = {};
+	for (let k, m in methods) l[k] = m.args;
+	print(sprintf('%J\n', l));
+} else if (mode == 'call') {
+	let m = methods[ARGV[1] || ''];
+	if (!m) { print('{"ok":0,"error":"unknown_method"}\n'); exit(0); }
+	let args = {};
+	let raw = fs.stdin.read('all');
+	if (raw) try { args = json(raw) || {}; } catch (e) {}
+	print(sprintf('%J\n', m.call(args)));
+} else if (mode == 'test-balance') {
+	let samples = [
+		'尊敬的客户，您的账户余额为23.45元',
+		'截至12月可用余额：-1.20元',
+		'您好，当前话费余额 100 元',
+		'欢迎使用'
+	];
+	let out = [];
+	for (let s in samples) push(out, parse_balance_amount(s));
+	print(sprintf('%J\n', out));
+}
