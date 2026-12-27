@@ -147,10 +147,11 @@ PY
 echo "=== 6. OpenClash DNS/IPv6 bypass tests (15 cases) ==="
 sh firmware/tests/test-dns.sh
 
-echo "=== 7. Uplink switching, rollback and IPv6 guard (15 cases) ==="
+echo "=== 7. Uplink switching, rollback and IPv6 guard (18 cases) ==="
 sh firmware/tests/test-wififirst-ipv6.sh
 
-echo "=== 7b. cell-guard 3G legacy-RAT & PDP-reject self-heal tests ==="
+echo "=== 7b. cell-guard and TX queue tests ==="
+python3 -B firmware/tests/test-cell-sample.py
 sh firmware/tests/test-cell-guard.sh
 
 echo "=== 8. Security, logd & trusted-MAC whitelist tests ==="

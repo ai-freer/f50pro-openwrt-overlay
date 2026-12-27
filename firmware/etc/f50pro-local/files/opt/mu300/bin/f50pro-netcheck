@@ -120,8 +120,11 @@ function get_ping_stats(target, count) {
 
 // Run both requests in parallel, with a per-transfer limit. No cookies,
 // redirects, user curlrc, saved bodies or proxy environment overrides.
-function start_https(url) {
-	return fs.popen("curl -q -s --noproxy '*' --max-filesize 16384 -m 5 " +
+function start_https(url, dev) {
+	// Bind the transfer, not just the label. A route change must not let a
+	// healthy standby link supply the results for the previously selected one.
+	if (!match(dev, /^(sipa_eth[0-9]{1,7}|phy0-sta0|wwan)$/)) return null;
+	return fs.popen("curl -q -s --interface 'if!" + dev + "' --noproxy '*' --max-filesize 16384 -m 5 " +
 		"-H 'Cache-Control: no-cache' -w '\\n%{http_code}' '" + url +
 		"?trial=" + time() + "' 2>/dev/null", 'r');
 }
@@ -146,9 +149,9 @@ function finish_https(job, name) {
 	return { name, ok:reason == 'ok', http_code:code, reason };
 }
 
-function check_direct() {
-	let a = start_https('https://www.baidu.com/robots.txt');
-	let b = start_https('https://www.cloudflare.com/cdn-cgi/trace');
+function check_direct(dev) {
+	let a = start_https('https://www.baidu.com/robots.txt', dev);
+	let b = start_https('https://www.cloudflare.com/cdn-cgi/trace', dev);
 	let first = finish_https(a, 'baidu');
 	let second = finish_https(b, 'cloudflare');
 	let aaaa = run_cmd("nslookup -type=AAAA www.baidu.com 127.0.0.1 2>/dev/null | grep -E 'Address.*:' | grep -v '127\\.0\\.0\\.1' | wc -l").out;
@@ -242,6 +245,8 @@ function get_uplink_info(sim) {
 function evaluate_advice(ping, direct, uplink) {
 	if (!uplink || uplink.kind == 'none')
 		return '异常：当前无可用默认出口，不建议视频会议';
+	if (direct?.reason == 'route_changed')
+		return '出口变化或与模式不符，结果已作废，请重新体检';
 	if (!direct || !direct.ok) {
 		if (direct?.passed == 1)
 			return '仅一站通过 HTTPS 正文校验，请复核另一站或线路，暂不建议视频会议';
@@ -266,11 +271,49 @@ function evaluate_advice(ping, direct, uplink) {
 	return '异常：Ping 无响应，虽公网 HTTPS 可达但链路不稳，不建议视频会议';
 }
 
-let home_job = start_home();
+// Validate the effective route before sending anything. A stale exclusive
+// policy must not spend traffic on the other uplink, even for diagnostics.
+function path_allowed(u, card, generation) {
+	if (index(['wifi_only','wifi_first','cell_first','cell_only'], u.mode) < 0 ||
+	    !match(u.dev, /^(sipa_eth[0-9]{1,7}|phy0-sta0|wwan)$/) ||
+	    (u.kind == 'cell' && (u.mode == 'wifi_only' || !u.cell_wan_up || card == null)) ||
+	    (u.kind == 'wifi' && (u.mode == 'cell_only' || !u.wifi_connected)) ||
+	    generation !== trim(fs.readfile('/run/f50pro-uplink-gen') ?? '') ||
+	    fs.stat('/run/unisoc-data-sim-switch') || fs.stat('/etc/unisoc-modem/cards/switch-journal.json') ||
+	    fs.stat('/run/mu300/f50pro-switch-incomplete')) return false;
+	let route = run_cmd('ip -4 route get 223.5.5.5 2>/dev/null');
+	let m = match(route.out, /\bdev\s+([a-zA-Z0-9_.-]+)/);
+	return route.rc == 0 && m && m[1] === u.dev;
+}
+
+let gen = trim(fs.readfile('/run/f50pro-uplink-gen') ?? '');
 let sim_info = get_sim_info();
 let uplink_info = get_uplink_info(sim_info);
-let ping_info = get_ping_stats('223.5.5.5', 6);
-let direct_info = check_direct();
+let allowed = path_allowed(uplink_info, sim_info.active_card, gen);
+let home_job = allowed ? start_home() : null;
+let ping_info = allowed ? get_ping_stats('223.5.5.5', 6) : { sent:0, received:0, loss_pct:null };
+let direct_info = null;
+let proxy_info = { ok:false, reason:'skipped' };
+if (allowed && path_allowed(uplink_info, sim_info.active_card, gen)) {
+	direct_info = check_direct(uplink_info.dev);
+	if (path_allowed(uplink_info, sim_info.active_card, gen))
+		proxy_info = check_proxy();
+}
+let home_info = finish_home(home_job);
+if (direct_info) {
+	let final_path = get_uplink_info(sim_info);
+	let final_card = sim_info.active_card;
+	if (uplink_info.kind == 'cell')
+		final_card = try_json(run_cmd('/opt/mu300/bin/mu300-physical-sim status 2>/dev/null').out)?.active_card;
+	if (final_card !== sim_info.active_card || !path_allowed(final_path, final_card, gen) ||
+	    final_path.dev !== uplink_info.dev || final_path.mode !== uplink_info.mode ||
+	    final_path.ssid !== uplink_info.ssid) direct_info = null;
+}
+if (!direct_info) {
+	direct_info = { ok:false, passed:0, targets:[], reason:'route_changed', http_code:'000', ipv6_aaaa_hits:0 };
+	home_info = finish_home(null);
+	proxy_info = { ok:false, reason:'skipped' };
+}
 ping_info.advice = evaluate_advice(ping_info, direct_info, uplink_info);
 
 let report = {
@@ -279,8 +322,8 @@ let report = {
 	ping: ping_info,
 	channels: {
 		direct: direct_info,
-		home: finish_home(home_job),
-		proxy: check_proxy()
+		home: home_info,
+		proxy: proxy_info
 	}
 };
 

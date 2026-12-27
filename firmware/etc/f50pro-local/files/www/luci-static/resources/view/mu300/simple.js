@@ -274,6 +274,26 @@ function modeOf(m) {
 	};
 }
 
+// A selected route and an established link alone do not prove Internet access.
+function pathState(up) {
+	var cell = up.kind === 'cell', wifi = up.kind === 'wifi';
+	var linked = cell ? !!up.wan_up : wifi && !!up.wifi?.connected;
+	var issue = '';
+	if (cell) {
+		switch (up.cell_path) {
+		case 'suspect': issue = '蜂窝传输待核实'; break;
+		case 'stalled': issue = '蜂窝传输阻塞'; break;
+		case 'recovering': issue = '正在恢复蜂窝传输'; break;
+		}
+	}
+	var fallback = up.mode === 'wifi_first' && cell ? '中继优先，当前回落到流量卡'
+		: up.mode === 'cell_first' && wifi ? '流量卡优先，当前回落到 Wi-Fi 中继' : '';
+	var conflict = (up.mode === 'wifi_only' && cell) || (up.mode === 'cell_only' && wifi);
+	var label = issue || (conflict ? '出口与模式不符' : !linked ? '出口未就绪'
+		: wifi ? '中继已连接' : '蜂窝已拨号');
+	return { issue: issue, label: label, fallback: fallback, ready: linked && !issue && !conflict };
+}
+
 return view.extend({
 	handleSaveApply: null, handleSave: null, handleReset: null,
 
@@ -323,7 +343,7 @@ return view.extend({
 		this._balTimers = {};
 		this._trendCard = null;
 		this._trendData = null;
-		this._check = null;
+		this.invalidateCheck();
 		this._cam = null;
 		this._prevGoodCard = null;
 		this._simRollbackCard = null;
@@ -371,6 +391,7 @@ return view.extend({
 	},
 
 	unload: function() {
+		this.invalidateCheck();
 		if (this._stopSummary) this._stopSummary();
 		if (this._stopRates) this._stopRates();
 		if (this._stopTrend) this._stopTrend();
@@ -399,10 +420,17 @@ return view.extend({
 
 	q: function(k) { return this._root.querySelector('[data-k="' + k + '"]'); },
 
+	invalidateCheck: function() {
+		this._checkSeq = (this._checkSeq || 0) + 1;
+		this._check = null;
+	},
+
 	paint: function(s) {
 		if (this._sum && (s.uptime < this._sum.uptime || s.active?.card !== this._sum.active?.card ||
 		    s.uplink?.mode !== this._sum.uplink?.mode || s.uplink?.kind !== this._sum.uplink?.kind ||
-		    JSON.stringify(s.services) !== JSON.stringify(this._sum.services))) this._check = null;
+		    s.uplink?.cell_path !== this._sum.uplink?.cell_path || s.uplink?.wan_up !== this._sum.uplink?.wan_up ||
+		    s.uplink?.wifi?.connected !== this._sum.uplink?.wifi?.connected || s.uplink?.wifi?.ssid !== this._sum.uplink?.wifi?.ssid ||
+		    JSON.stringify(s.services) !== JSON.stringify(this._sum.services))) this.invalidateCheck();
 		this.updateCamera(s.camera);
 		this._sum = s;
 		var t = s.temp || {};
@@ -433,14 +461,15 @@ return view.extend({
 		var a = s.active || {}, up = s.uplink || {}, t = s.temp || {};
 		var card = this.activeCard(s), u = (card && card.usage) || {};
 		var wifi = up.kind === 'wifi';
-		var online = wifi ? !!(up.wifi && up.wifi.connected) : (!!up.wan_up && up.kind !== 'none');
+		var path = pathState(up);
 		var title = wifi ? 'Wi-Fi 中继' : (a.name || (card && card.name) || '未知');
 		var net = wifi
-			? '<span>' + esc(up.wifi.ssid || '上级 Wi-Fi') + (up.wifi.signal != null ? ' · ' + wifiLabel(up.wifi.signal) : '') + '</span>'
+			? '<span>' + esc(up.wifi?.ssid || '上级 Wi-Fi') + (up.wifi?.signal != null ? ' · ' + wifiLabel(up.wifi.signal) : '') + '</span>'
 			: (a.registered
 				? bars(a.bars || 0) + '<span>' + esc((a.network ? a.network.replace('中国', '') + '网络' : '') + (a.rat ? ' · ' + a.rat : '') +
 					(a.quality && a.quality !== '未知' ? ' · 信号' + a.quality : '')) + '</span>'
 				: '<span>正在搜索网络…</span>');
+		if (path.fallback) net += '<span class="fs-chip warn">' + path.fallback + '</span>';
 		if (a.roaming) net += '<span class="fs-chip warn">漫游中 · 注意费用</span>';
 		var tLabel = t.alert_src === 'board' ? '机身 ' : '芯片 ';
 		var tVal = t.alert_temp != null ? t.alert_temp : t.hottest;
@@ -451,7 +480,7 @@ return view.extend({
 
 		var usage;
 		if (wifi) {
-			usage = '<div><div class="fs-mrow"><span class="fs-muted">走 Wi-Fi 中继，不消耗流量卡</span></div>' +
+			usage = '<div><div class="fs-mrow"><span class="fs-muted">当前默认出口为 Wi-Fi 中继</span></div>' +
 				'<div class="fs-muted">' + (card ? esc(card.name) + ' 今日已用 ' + bytes(u.today_used) : '') + '</div></div>';
 		} else if (u.has_plan) {
 			var pd = pct(u.today_used, u.daily_limit), pm = pct(u.cycle_used, u.monthly_limit);
@@ -470,7 +499,7 @@ return view.extend({
 		}
 
 		this.q('hero').innerHTML =
-			'<div><div class="fs-who' + (online ? '' : ' down') + '"><span class="fs-dot"></span>' + (online ? '正在上网' : '没有联网') +
+			'<div><div class="fs-who' + (path.ready ? '' : ' down') + '"><span class="fs-dot"></span>' + path.label +
 				(!wifi && (a.position || (card && card.position)) ? '<span class="fs-pos">' + esc(a.position || card.position) + '</span>' : '') + '</div>' +
 			'<div class="fs-carrier">' + esc(title) + '</div>' +
 			'<div class="fs-net">' + net + '</div>' +
@@ -511,7 +540,9 @@ return view.extend({
 		var camBusy = !!(this._busy.cam || (this._cam && !this._cam.done) || (this._check && this._check.camera && !this._check.camera.done));
 		var up = s.uplink || {}, m = modeOf(up.mode), busy = !!this._busy.mode;
 		var hasWifi = !!(up.wifi && up.wifi.ssid);
+		var path = pathState(up);
 		var fb = this._modeFallback;
+		if (fb && (fb.target !== up.mode || (path.ready && !path.fallback))) this._modeFallback = fb = null;
 		var fbHtml = fb ? '<div class="fs-note">' + esc(fb.msg) +
 			(fb.mode ? ' <button type="button" class="fs-btn" data-act="revert-mode"' + (busy ? ' disabled' : '') + '>切回上一模式</button>' : '') + '</div>' : '';
 		this.q('mode').innerHTML =
@@ -520,6 +551,7 @@ return view.extend({
 			'<button type="button" data-act="primary" data-arg="cell" class="' + (m.primary === 'cell' ? 'on' : '') + '"' + (busy ? ' disabled' : '') + '>流量卡<small>用 SIM 卡上网</small></button>' +
 			'<button type="button" data-act="primary" data-arg="wifi" class="' + (m.primary === 'wifi' ? 'on' : '') + '"' + (busy ? ' disabled' : '') + '>Wi-Fi 中继<small>' +
 				(hasWifi ? esc(up.wifi.ssid) : '连酒店 / 家里 Wi-Fi') + '</small></button></div>' +
+			(path.fallback || path.issue ? '<div class="fs-note">' + [path.fallback, path.issue].filter(Boolean).join(' · ') + '</div>' : '') +
 			fbHtml +
 			'<div class="fs-row"><div class="t"><b>断线自动切到另一条</b><span class="fs-muted">' +
 				(m.primary === 'cell' ? '流量卡断了改用 Wi-Fi，恢复后切回' : 'Wi-Fi 断了改用流量卡，恢复后切回') + '</span></div>' +
@@ -592,9 +624,10 @@ return view.extend({
 				cls += ' active';
 				var registered = !!(s.active && s.active.registered);
 				var dialled = registered && !!(s.uplink && s.uplink.wan_up);
+				var issue = pathState(s.uplink || {}).issue;
 				var selected = !registered ? '已选 · 未注册' : !dialled ? '已选 · 未拨通' :
-					s.uplink.kind === 'wifi' ? '蜂窝待机' : s.uplink.kind === 'cell' ? '使用中' : '已选中';
-				tag = '<span class="fs-tag' + (dialled && s.uplink.kind === 'cell' ? ' on' : '') + '">' + selected + '</span>';
+					s.uplink.kind === 'wifi' ? '蜂窝待机' : s.uplink.kind === 'cell' ? (issue || '已拨号') : '已选中';
+				tag = '<span class="fs-tag' + (dialled && !issue && s.uplink.kind === 'cell' ? ' on' : '') + '">' + selected + '</span>';
 				st = u.has_plan
 					? '<span class="fs-nw">本期 <b>' + bytes(u.cycle_used) + '</b> / ' + gb(u.monthly_limit) + '</span><br>今日 <b>' + bytes(u.today_used) + '</b>'
 					: '今日 <b>' + bytes(u.today_used) + '</b><br>' + (c.pool_shared ? '<span class="fs-tag pool">内置共用池</span> ' : '') + '套餐未设置';
@@ -949,7 +982,7 @@ return view.extend({
 		});
 	},
 
-	setMode: function(primary, auto, skipConfirm) {
+	setMode: function(primary, auto, revert) {
 		var self = this, s = this._sum;
 		if (!s || this._busy.mode) return;
 		var cur = modeOf(s.uplink && s.uplink.mode);
@@ -964,18 +997,29 @@ return view.extend({
 		}
 		var wifiConnected = !!(s.uplink && s.uplink.wifi && s.uplink.wifi.connected);
 		var modeLabel = ({ cell_first: '流量卡优先并自动切换', wifi_first: 'Wi-Fi 中继优先并自动切换', cell_only: '仅流量卡上网', wifi_only: '仅 Wi-Fi 中继上网' })[mode] || mode;
-		var ask = skipConfirm ? Promise.resolve(true)
-			: (mode === 'wifi_only' && !wifiConnected)
+		var ask = (mode === 'wifi_only' && !wifiConnected)
 				? M.confirmBox('上级 Wi-Fi 当前未连接，仍要切到仅 Wi-Fi？',
 					'现在没有连上上级 Wi-Fi，切成「仅 Wi-Fi 中继上网」后设备会立即断网，且不会自动切回流量卡。建议开启断线自动切换或取消。',
 					{ okText: '仍要切换', danger: true })
 				: M.confirmBox('切换为「' + modeLabel + '」？',
 					'切换出口会影响所有已连接设备，当前连接可能短暂中断。',
 					{ okText: '切换' });
-		ask.then(function(ok) {
-			if (!ok) return;
+		return ask.then(async function(ok) {
+			if (!ok || self._busy.mode) return;
+			// A physical gesture or loss of association can supersede an open dialog.
+			var live = revert ? await callSummary().catch(function() { return null; }) : self._sum;
+			if (self._busy.mode || !self._root?.isConnected ||
+			    (revert && (!live?.ok || self._modeFallback !== revert || revert.target !== prevMode)) ||
+			    live?.uplink?.mode !== prevMode || self._sum?.uplink?.mode !== prevMode ||
+			    (mode === 'wifi_only' && (wifiConnected !== !!live?.uplink?.wifi?.connected ||
+			        s.uplink?.wifi?.ssid !== live?.uplink?.wifi?.ssid))) {
+				M.toast('出口或连接状态已变化，请刷新后重新确认。', { type: 'warn' });
+				if (revert && live?.ok && self._root?.isConnected && !self._busy.mode) self.paint(live);
+				return;
+			}
 			self._busy.mode = true;
 			self._modeFallback = null;
+			self.invalidateCheck();
 			self.paintMode(s);
 			return callRouteMode(mode).then(function(r) {
 				if (!r || !r.ok) {
@@ -988,17 +1032,18 @@ return view.extend({
 					}).then(function(fresh) {
 						if (fresh && fresh.ok) {
 							var fu = fresh.uplink || {};
-							var okNet = fu.kind === 'wifi' ? !!(fu.wifi && fu.wifi.connected) : (!!fu.wan_up && fu.kind !== 'none');
-							if (fu.mode === mode && okNet) {
+							var path = pathState(fu);
+							if (fu.mode === mode && path.ready && !path.fallback) {
 								self._modeFallback = null;
-								M.toast('已切换并确认联网', { type: 'success' });
+								M.toast('模式已确认，' + path.label + '。公网请用网络体检验证。', { type: 'success' });
 								self.paint(fresh);
 								return;
 							}
 						}
 						if (attempt < 2) return checkOnline(attempt + 1);
-						self._modeFallback = { mode: prevMode, msg: '已切换到「' + modeLabel + '」，但当前出口尚未确认联网。' };
-						M.toast('出口已切换，但尚未确认联网', { type: 'warn' });
+						var detail = fu && fu.mode === mode ? [path.fallback, path.label].filter(Boolean).join(' · ') : '未确认目标模式';
+						self._modeFallback = fu && fu.mode === mode ? { mode: prevMode, target: mode, msg: '未确认「' + modeLabel + '」的首选出口可用。' } : null;
+						M.toast(detail + '，请核对实际出口。', { type: 'warn' });
 						if (fresh && fresh.ok) self.paint(fresh);
 					});
 				};
@@ -1015,9 +1060,9 @@ return view.extend({
 
 	revertMode: function() {
 		var fb = this._modeFallback;
-		if (!fb || !fb.mode) return;
+		if (!fb || !fb.mode || fb.target !== this._sum?.uplink?.mode) return;
 		var m = modeOf(fb.mode);
-		this.setMode(m.primary, m.auto, true);
+		return this.setMode(m.primary, m.auto, fb);
 	},
 
 	toggleService: function(name, on) {
@@ -1030,7 +1075,7 @@ return view.extend({
 				: Promise.resolve(true);
 		ask.then(function(ok) {
 			if (!ok) return;
-			self._check = null; self.paintMode(s);
+			self.invalidateCheck(); self.paintMode(s);
 			self._busy['svc_' + name] = true;
 			self.paintSvcs(s);
 			return callService(name, on).then(function(r) {
@@ -1089,11 +1134,15 @@ return view.extend({
 		var self = this;
 		if (this._busy.check) return;
 		this._busy.check = true;
-		this._check = null;
+		this.invalidateCheck();
+		var seq = this._checkSeq, busy = this._busy;
 		this.paintMode(this._sum);
-		callNetcheck().then(function(r) { self._check = r || { ok: 0 }; })
-			.catch(function() { self._check = { ok: 0 }; })
-			.finally(function() { self._busy.check = false; self.paintMode(self._sum); });
+		return callNetcheck().catch(function() { return null; }).then(function(r) {
+			if (seq === self._checkSeq) self._check = r || { ok: 0 };
+		}).finally(function() {
+			busy.check = false;
+			if (busy === self._busy && self._root?.isConnected) self.paintMode(self._sum);
+		});
 	},
 
 	runCameraCheck: function() {
@@ -1195,11 +1244,10 @@ return view.extend({
 						}).then(function(fresh) {
 							if (fresh && fresh.ok && fresh.active && fresh.active.card === cid) {
 								if (fresh.active.registered && fresh.uplink && fresh.uplink.wan_up) {
-									self._simRollbackCard = null;
-									self._simMsg = fresh.uplink.kind === 'wifi'
-										? '已切到「' + card.name + '」（当前走 Wi-Fi 中继，蜂窝待机就绪）。'
-										: '已切到「' + card.name + '」，蜂窝网络已连通。';
-									M.toast(fresh.uplink.kind === 'wifi' ? '已切到「' + card.name + '」（蜂窝待机）' : '已切到「' + card.name + '」，已联网', { type: 'success' });
+									var path = pathState(fresh.uplink);
+									self._simRollbackCard = !path.ready && self._prevGoodCard !== cid ? self._prevGoodCard : null;
+									self._simMsg = '已选中「' + card.name + '」，' + [path.fallback, path.label].filter(Boolean).join(' · ') + '。';
+									M.toast(self._simMsg, { type: path.ready && !path.fallback ? 'success' : 'warn' });
 									self.paint(fresh);
 									return;
 								}

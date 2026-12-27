@@ -100,6 +100,7 @@ for rel in \
     opt/mu300/bin/mu300-physical-sim \
     opt/mu300/bin/mu300-data-sim \
     opt/mu300/bin/mu300-sms \
+    opt/mu300/bin/f50pro-cell-sample \
     opt/mu300/bin/f50pro-cell-guard \
     opt/mu300/bin/f50pro-oc-bypass-sync \
     opt/mu300/bin/f50pro-netcheck \

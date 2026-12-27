@@ -531,6 +531,137 @@ function check_pdp_or_legacy_rat_stall(slot, now) {
 	return acted;
 }
 
+// A bearer can remain up while the kernel cannot drain the transmit queue.
+// Reuse the existing tick. No idle pings, DNS, AT polling or HTTP traffic.
+const SAMPLE_BIN = ROOT + '/opt/mu300/bin/f50pro-cell-sample';
+const PATH_FILE = ROOT + '/run/f50pro-cell-path.json';
+const RENEW_FILE = ROOT + '/run/f50pro-cell-renew';
+const RENEW_GAP = 300;
+
+function counter_ok(n) {
+	return type(n) == 'int' && n >= 0;
+}
+
+function path_sample(wan) {
+	let dev = wan?.l3_device;
+	if (wan?.up !== true || wan?.pending !== false || wan?.autostart !== true ||
+	    wan?.available !== true || !has_address(wan['ipv4-address']) ||
+	    type(dev) != 'string' || !match(dev, /^sipa_eth[0-9]{1,7}$/)) return null;
+	let p = fs.popen('timeout 3 ' + SAMPLE_BIN + ' ' + dev + ' 2>/dev/null', 'r');
+	if (!p) return null;
+	let body = p.read('all');
+	if (p.close() !== 0) return null;
+	let s;
+	try { s = json(body); } catch (e) { return null; }
+	if (s?.ok !== true || s.primary !== true || s.dev !== dev ||
+	    !counter_ok(s.ifindex) || s.ifindex < 1 || !counter_ok(s.tx) || !counter_ok(s.rx) ||
+	    !counter_ok(s.qlen) || !counter_ok(s.drops)) return null;
+	return s;
+}
+
+function path_write(path, data) {
+	let tmp = path + '.' + fs.readlink('/proc/self') + '.tmp';
+	if (fs.writefile(tmp, data) === length(data) && fs.chmod(tmp, 384) && fs.rename(tmp, path))
+		return true;
+	fs.unlink(tmp);
+	return false;
+}
+
+// Don't turn congestion, normal resource wakeups or an HTTP failure into
+// radio resets. A renew refreshes netifd state, not the modem or queue.
+function can_renew(now) {
+	let last = read_json(RENEW_FILE);
+	return last == null ? !fs.stat(RENEW_FILE) : counter_ok(last) && now - last >= RENEW_GAP;
+}
+
+function renew_stalled_path(slot, s) {
+	if (policy_state(slot) != 'allowed') return 'stalled';
+	let current = path_sample(read_wan_status());
+	if (!current || current.dev !== s.dev || current.ifindex !== s.ifindex ||
+	    current.tx !== s.tx || current.rx < s.rx || current.drops < s.drops ||
+	    current.qlen == 0 || recovery_intent(slot) !== s.intent || is_busy(slot) != null)
+		return 'unknown';
+	let now = mono_sec();
+	if (!can_renew(now)) return 'stalled';
+	if (!path_write(RENEW_FILE, sprintf('%d\n', now))) return 'stalled';
+	let rc = system(['ubus', '-t', '3', 'call', 'network.interface.wan', 'renew']);
+	log_sys(sprintf('cell TX stalled for %ds, backlog %d, WAN renew rc=%d (unverified)',
+		now - s.since, current.qlen, rc));
+	return rc === 0 ? 'recovering' : 'stalled';
+}
+
+function try_path_renew(slot, s) {
+	let keys_lock = null;
+	let sim_lock = null;
+	let state = 'stalled';
+	try {
+		keys_lock = fs.open(KEY_MUTEX, 'ae', 384);
+		if (keys_lock && keys_lock.lock('xn')) {
+			sim_lock = fs.open(SIM_MUTEX, 'ae', 384);
+			if (sim_lock && sim_lock.lock('xn'))
+				state = renew_stalled_path(slot, s);
+		}
+	} catch (e) {
+		log_sys('unable to recheck stalled cell path');
+	}
+	if (sim_lock) sim_lock.close();
+	if (keys_lock) keys_lock.close();
+	return state;
+}
+
+function record_path(slot, now) {
+	let intent = recovery_intent(slot);
+	if (intent == null || is_busy(slot) != null) return false;
+	let card = cfg.get('unisoc_modem', 'main', 'f50pro_route' + slot);
+	if (!match(card ?? '', /^[1-4]$/) || cfg.get('unisoc_modem', 'main', 'f50pro_card') !== card)
+		return false;
+	let s = path_sample(read_wan_status());
+	if (!s || recovery_intent(slot) !== intent || is_busy(slot) != null) return false;
+	s.intent = intent;
+	s.slot = int(slot);
+	s.card = int(card);
+	s.gen = trim(fs.readfile(ROOT + '/run/f50pro-uplink-gen') ?? '');
+	s.at = now;
+	s.state = 'unknown';
+	let old = read_json(PATH_FILE);
+	// Two consecutive ten-second intervals, never absolute error counters.
+	// A sample after a suspend, a new interface, a mode change or a counter
+	// rollback starts a new baseline. A healthy idle link has no backlog.
+	if (old?.intent === intent && old.dev === s.dev && old.ifindex === s.ifindex &&
+	    counter_ok(old.at) && now - old.at >= 8 && now - old.at <= 16 &&
+	    counter_ok(old.tx) && counter_ok(old.rx) && counter_ok(old.drops) &&
+	    counter_ok(old.qlen) && s.tx >= old.tx && s.rx >= old.rx && s.drops >= old.drops) {
+		let lost = s.drops - old.drops;
+		let sent = s.tx - old.tx;
+		let backed_up = s.qlen > 0 && old.qlen > 0 && sent == 0;
+		let stopped = backed_up && (lost > 0 || (s.flow === true && old.flow === true));
+		let overloaded = lost >= 32 && lost > sent;
+		// A flushed queue without actual TX progress is not a recovery.
+		if (sent == 0 && (old.state == 'recovering' || old.state == 'stalled'))
+			s.state = 'stalled';
+		else if (backed_up) s.state = 'suspect';
+		if (stopped || overloaded) {
+			// Loss and full stalls can alternate. Keep the warning continuous,
+			// but require an uninterrupted stop before requesting a refresh.
+			s.reason = stopped ? 'stopped' : 'loss';
+			s.since = (counter_ok(old.since) && old.since <= old.at) ? old.since : old.at;
+			if (stopped)
+				s.stopped_at = (counter_ok(old.stopped_at) && old.stopped_at <= old.at)
+					? old.stopped_at : old.at;
+			if (s.state != 'stalled') s.state = 'suspect';
+			if (now - s.since >= 20) {
+				s.state = 'stalled';
+				if (old.state != 'stalled' && old.state != 'recovering')
+					log_sys(sprintf('cell TX impaired: %s, lost=%d, sent=%d', s.reason, lost, sent));
+				if (stopped && now - s.stopped_at >= 20 && can_renew(now) && (pdp_cooldown_until == null || now >= pdp_cooldown_until))
+					s.state = try_path_renew(slot, s);
+				if (s.state == 'unknown') return false;
+			}
+		}
+	}
+	return path_write(PATH_FILE, sprintf('%J\n', s));
+}
+
 let run_once = false;
 for (let a in ARGV) {
 	if (a == '--status') {
@@ -544,6 +675,14 @@ for (let a in ARGV) {
 function tick() {
 	let now = mono_sec();
 	let slot = active_data_slot();
+	// A missing helper must not disable PDP recovery on an older rootfs.
+	try {
+		if (slot == null || !fs.access(SAMPLE_BIN, 'x') || !record_path(slot, now))
+			fs.unlink(PATH_FILE);
+	} catch (e) {
+		fs.unlink(PATH_FILE);
+		log_sys('cell TX sample unavailable');
+	}
 	if (slot == null) { unreg_since = null; reset_stall(); return; }
 	if (last_slot != slot) {
 		last_slot = slot;

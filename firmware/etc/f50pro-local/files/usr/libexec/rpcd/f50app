@@ -330,6 +330,22 @@ function camera_result() {
 	return r;
 }
 
+// A stale or mismatched sample is not evidence about this uplink. Never
+// expose raw counters, internal policy keys or another SIM's status.
+function cell_path_status(dev, slot, card) {
+	if (!match(dev, /^sipa_eth[0-9]{1,7}$/) || card == null) return 'unknown';
+	let s = read_json('/run/f50pro-cell-path.json');
+	if (s?.ok !== true || s.primary !== true || s.dev !== dev ||
+	    s.slot !== slot || s.card !== card || type(s.at) != 'int' ||
+	    type(s.ifindex) != 'int' || s.ifindex < 1 ||
+	    index(['suspect','stalled','recovering'], s.state) < 0) return 'unknown';
+	let t = match(fs.readfile('/proc/uptime') ?? '', /^([0-9]+)/);
+	if (!t || int(t[1]) < s.at || int(t[1]) - s.at > 25 ||
+	    s.gen !== trim(fs.readfile('/run/f50pro-uplink-gen') ?? '') ||
+	    readnum('/sys/class/net/' + dev + '/ifindex') !== s.ifindex) return 'unknown';
+	return s.state;
+}
+
 function summary() {
 	let now = time();
 	let phys = call('mu300dash', 'physical_sim_get', {}) || {};
@@ -427,6 +443,8 @@ function summary() {
 			kind: uplink_kind,
 			mode: rep.route_mode || null,
 			wan_up: !!info.wan?.up,
+			cell_path: uplink_kind == 'cell' && info.wan?.up
+				? cell_path_status(def_dev, data_slot, active_card) : 'unknown',
 			wifi: { connected: !!sta.connected, ssid: sta.ssid || '', signal: num(sta.signal) },
 			counters: { device: wan_dev, rx: readnum('/sys/class/net/' + wan_dev + '/statistics/rx_bytes'),
 				tx: readnum('/sys/class/net/' + wan_dev + '/statistics/tx_bytes'), ts: now }
@@ -704,9 +722,13 @@ function netcheck() {
 	let p = fs.popen(NETCHECK + ' --json 2>/dev/null', 'r');
 	if (!p) return { ok: 0, error: 'netcheck_unavailable' };
 	let out = p.read('all') || '';
-	p.close();
+	if (p.close() !== 0) return { ok: 0, error: 'netcheck_failed' };
 	try {
 		let j = json(out);
+		if (j?.channels?.direct?.reason == 'route_changed')
+			return { ok: 0, error: 'route_changed' };
+		if (type(j?.channels?.direct) != 'object' || type(j?.ping) != 'object')
+			return { ok: 0, error: 'netcheck_failed' };
 		j.ok = 1; j.ts = time(); return j;
 	}
 	catch (e) { return { ok: 0, error: 'netcheck_failed' }; }

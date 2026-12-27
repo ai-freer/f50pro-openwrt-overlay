@@ -20,7 +20,7 @@ const down = { up: false, pending: false, autostart: true, available: true };
 const up = { ...down, up: true, l3_device: 'sipa_eth0', 'ipv4-address': [{ address: '192.0.2.1' }] };
 const noResponse = Symbol('ubus unavailable');
 function runOnce({ now, files, uciData, env = {}, wanStatus = down, mtimes = {}, onAction,
-    quotaRc = 0, roamingRc = 0, ifdownRc = 0, ifupRc = 0, locked = '', cfunReply = '+CFUN: 1\nOK\n' }) {
+    sample, renewRc = 0, quotaRc = 0, roamingRc = 0, ifdownRc = 0, ifupRc = 0, locked = '', cfunReply = '+CFUN: 1\nOK\n' }) {
   const actions = [];
   const mem = { ...files };
   uciData = JSON.parse(JSON.stringify(uciData));
@@ -28,7 +28,7 @@ function runOnce({ now, files, uciData, env = {}, wanStatus = down, mtimes = {},
     actions.push(action);
     if (onAction) onAction(action, mem, uciData);
   };
-  let wanReads = 0, lockCount = 0, quotaReads = 0, roamReads = 0, cfunReads = 0;
+  let samples = 0, wanReads = 0, lockCount = 0, quotaReads = 0, roamReads = 0, cfunReads = 0;
   // Collect lock evidence outside the daemon's exception handler.
   const criticalActions = [];
   const __iter = (x) => Array.isArray(x) ? x : (x && typeof x === 'object' ? Object.keys(x) : []);
@@ -61,6 +61,10 @@ function runOnce({ now, files, uciData, env = {}, wanStatus = down, mtimes = {},
     if (Array.isArray(cmd)) {
       const s = cmd.join(' ');
       before(s);
+      if (s === 'ubus -t 3 call network.interface.wan renew') {
+        criticalActions.push([s,lockCount]);
+        return renewRc;
+      }
       if (s === 'ifup wan' || s === 'ifdown wan') criticalActions.push([s,lockCount]);
       if (s === 'ifup wan') return ifupRc;
       if (s === 'ifdown wan') return ifdownRc;
@@ -72,6 +76,9 @@ function runOnce({ now, files, uciData, env = {}, wanStatus = down, mtimes = {},
     return 0;
   };
   const fsMock = {
+    readlink: () => '101',
+    rename: (a,b) => { mem[b]=mem[a];delete mem[a];return true; },
+    chmod: () => true,
     readfile: (p) => Object.prototype.hasOwnProperty.call(mem, p) ? mem[p] : null,
     writefile: (p, data) => { mem[p] = String(data); return String(data).length; },
     stat: (p) => Object.prototype.hasOwnProperty.call(mem, p) || p === '/usr/libexec/unisoc-modem/quota' ?
@@ -92,11 +99,15 @@ function runOnce({ now, files, uciData, env = {}, wanStatus = down, mtimes = {},
     },
     mkdir: () => true,
     unlink: (p) => { delete mem[p]; return true; },
-    access: (p) => (p === '/usr/libexec/unisoc-modem/quota' || p === '/usr/libexec/unisoc-modem/roaming'),
+    access: (p) => (sample !== undefined && p.endsWith('/f50pro-cell-sample')) || (p === '/usr/libexec/unisoc-modem/quota' || p === '/usr/libexec/unisoc-modem/roaming'),
     popen: (cmd) => {
       before('POPEN:' + cmd);
       if (cmd.includes('+SFUN=')) criticalActions.push([cmd,lockCount]);
       let out = '';
+      if (cmd.includes('f50pro-cell-sample')) {
+        const value=typeof sample==='function'?sample(samples++):sample;
+        return { read:()=>value==='broken'?'bad':JSON.stringify(value),close:()=>value===noResponse?1:0 };
+      }
       if (cmd.includes('network.interface.wan status')) {
         const value = typeof wanStatus === 'function' ? wanStatus(wanReads++) : wanStatus;
         if (value === noResponse) return { read: () => JSON.stringify(down), close: () => 1 };
@@ -388,5 +399,96 @@ for (const prev of [noCfun, failed, checked('wrong RF mode', {cfunReply:'+CFUN: 
   }
 }
 console.log('PASS case 13: no competing recovery on stopped WAN after cooldown');
-console.log('ALL CELL-GUARD TESTS PASSED (13/13)');
+// Recover a stuck transmit queue without cycling an active bearer.
+const pathFile='/run/f50pro-cell-path.json';
+const renew='ubus -t 3 call network.interface.wan renew';
+const identity={...baseUci,unisoc_modem:{main:{data_sim:'0',f50pro_card:'3',f50pro_route0:'3'}}};
+const q={ok:true,primary:true,dev:'sipa_eth0',ifindex:6,tx:100,rx:100,drops:300,qlen:40,flow:true};
+function observe(t,files=baseFiles(),change={},options={}) {
+  const r=tick(t,files,{uciData:identity,wanStatus:up,sample:{...q,...change},...options});
+  assert(!r.actions.some(a=>a.includes('SFUN=')||a==='ifup wan'||a==='ifdown wan'),'no disruptive recovery on active WAN');
+  r.state=JSON.parse(r.files[pathFile]||'{}').state;
+  r.requested=r.actions.includes(renew);
+  return r;
+}
+const one=observe(100);
+assert.strictEqual(one.state,'unknown');
+const two=observe(110,one.files);
+assert.strictEqual(two.state,'suspect');
+const three=observe(120,two.files);
+assert(three.requested && three.state==='recovering');
+const four=observe(130,three.files);
+assert(!four.requested && four.state==='stalled','acknowledgment must not report success');
+const flushed=observe(130,three.files,{qlen:0,flow:false});
+assert(flushed.state==='stalled' && !flushed.requested,'queue flush alone cannot clear failed TX');
+assert(four.actions.every(a=>!a.includes('quota check')),'no policy calls while cooling down');
+assert(!observe(120,{...two.files,'/run/f50pro-cell-renew':'broken'}).requested);
+const cleared=observe(140,four.files,{tx:101,qlen:0,flow:false});
+assert.strictEqual(cleared.state,'unknown');
+const reject=observe(120,two.files,{},{renewRc:1});
+assert(reject.requested && reject.state==='stalled');
+assert(!observe(130,reject.files).requested);
+let cycle=three;
+for(let t=130;t<=420;t+=10) {
+  cycle=observe(t,cycle.files);
+  assert.strictEqual(cycle.requested,t===420,'renew rate limit');
+}
+console.log('PASS case 14: continuous queue stall, bounded renew, no false recovery');
+
+for (const attrs of [{qlen:0},{qlen:null},{drops:null},{ifindex:9},{tx:99},{rx:1},{drops:100},
+    {ok:false},{primary:false},{dev:'sipa_eth1'},{flow:false},{tx:101},{tx:'100'}]) {
+  const r=observe(120,two.files,attrs);
+  assert(!r.requested && !['stalled','recovering'].includes(r.state),JSON.stringify(attrs));
+}
+for (const opts of [{wanStatus:{...up,pending:true}},{wanStatus:{...up,autostart:false}},
+  {wanStatus:{...up,available:false}},{wanStatus:{...up,l3_device:'unexpected path'}},
+  {wanStatus:noResponse},{sample:noResponse},{sample:null},{sample:'broken'}]) {
+  const r=observe(120,two.files,{},opts);
+  assert(!r.requested && !r.state);
+}
+let idle=observe(100,baseFiles(),{qlen:0,flow:false});
+for (let t=110;t<=150;t+=10) {
+  idle=observe(t,idle.files,{qlen:0,flow:t===120,tx:100,errors:t});
+  assert(!idle.requested && idle.state==='unknown');
+}
+for(const t of [75,110,115,127,180]) assert(!observe(t,two.files).requested);
+let drop=observe(110,one.files,{tx:104,drops:400,flow:false});
+drop=observe(120,drop.files,{tx:109,drops:600,flow:false});
+assert(drop.state==='stalled' && !drop.requested,'high loss with progress must warn, not redial');
+let mixed=two;
+for (let n=1;n<=4;n++) {
+  mixed=observe(110+10*n,mixed.files,{tx:100+Math.ceil(n/2),drops:300+500*n});
+  assert(!mixed.requested && mixed.state==='stalled');
+}
+const incomplete=observe(120,two.files,{flow:null});
+assert(!incomplete.requested && incomplete.state==='suspect');
+console.log('PASS case 15: idle, transient flow control, stale samples, missing counters and congestion');
+
+for(const opts of [{locked:'sim'},{locked:'key'},{quotaRc:9},{roamingRc:8},
+  {wanStatus:n=>n===0?up:down}, {sample:n=>n===0?q:{...q,primary:false}},
+  {sample:n=>n===0?q:{...q,tx:105}}, {sample:n=>n===0?q:{...q,ifindex:23}},
+  {onAction(a,m){if(a.includes('roaming check'))m[modePath]='wifi_only';}},
+  {onAction(a,m){if(a.includes('roaming check'))m['/run/mu300-mobile-data-manual-down']='';}},
+  {onAction(a,m,u){if(a.includes('quota check'))u.unisoc_modem.main.f50pro_card='2';}}])
+  assert(!observe(120,two.files,{},opts).requested);
+for (const change of [{[modePath]:'wifi_only'},{'/run/f50pro-uplink-gen':'4'},
+    {'/run/mu300-mobile-data-manual-down':''},{'/run/unisoc-data-sim-switch':''},
+    {'/run/mu300-data-sim-actual':'1'},{'/etc/mu300/sim-radio':'0 1'}])
+  assert(!observe(120,{...two.files,...change}).requested);
+console.log('PASS case 16: same interface and SIM, mode, policy and dual locks rechecked');
+// An LTE-only service area is a normal operating condition. Even a large
+// historical drop total, minor loss and a resource wake are not an outage.
+const lte=baseFiles({
+ '/run/mu300-registration/slot0.json':JSON.stringify({slot:0,stat:1,rat:7}),
+ '/run/mu300-registration/slot0-nr.json':JSON.stringify({slot:0,stat:4}),
+ [dialPath]:JSON.stringify({phase:'connected'})
+});
+let live=lte;
+for (let i=0;i<10;i++) {
+ const normal=observe(300+i*10,live,{tx:100+i*100,rx:100+i*30,qlen:i%2,flow:i%2===1,drops:250000+i});
+ assert(!normal.requested && normal.state==='unknown');
+ live=normal.files;
+}
+console.log('PASS case 17: LTE-only link with progress is not a stalled bearer');
+console.log('ALL CELL-GUARD TESTS PASSED (17/17)');
 JS
