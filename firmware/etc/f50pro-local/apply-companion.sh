@@ -65,6 +65,46 @@ if [ -f "$MENU_JS" ] && ! grep -q "label: '回家与代理'" "$MENU_JS" && grep 
         "$MENU_JS"
     grep -q "label: '回家与代理'" "$MENU_JS" && NEED_MENU=1 && logger -t f50pro-local "companion: patched $MENU_JS (回家与代理)" || true
 fi
+if [ -f "$MENU_JS" ] && grep -q "aliases: 'repeater 中继 上行'" "$MENU_JS"; then
+    sed -i "s#aliases: 'repeater 中继 上行'#aliases: 'repeater 中继 上行 cell_only wifi_only cell_first wifi_first 仅流量卡 仅Wi-Fi中继 流量卡优先 Wi-Fi中继优先'#" "$MENU_JS"
+    grep -q "cell_only wifi_only cell_first wifi_first" "$MENU_JS" && NEED_MENU=1 && logger -t f50pro-local "companion: patched $MENU_JS (mode aliases)" || true
+fi
+if [ -f "$MENU_JS" ] && grep -q "'纯 SIM 模式'" "$MENU_JS"; then
+    sed -i "s#'纯 SIM 模式'#'仅流量卡 (cell_only)'#g" "$MENU_JS"
+    logger -t f50pro-local "companion: patched $MENU_JS (mode label)" || true
+fi
+
+# 统一 4 种上网出口模式命名：wifi-repeater.js / f50pro-keys.js / home.js
+REPEATER_JS=/www/luci-static/resources/view/network/wifi-repeater.js
+if [ -f "$REPEATER_JS" ]; then
+    if grep -qE 'Wi-Fi 中继（阻断蜂窝）|蜂窝数据（阻断 Wi-Fi）|Wi-Fi 优先（双网自动热备）|流量卡优先（双网自动热备）|出口已切换至蜂窝数据，|出口已切换至 Wi-Fi 中继，|已无极切换至蜂窝数据（Wi-Fi 上行已软件阻断）|已无极切换至 Wi-Fi 中继（蜂窝已软件阻断）' "$REPEATER_JS"; then
+        sed -i \
+            -e "s#'Wi-Fi 中继（阻断蜂窝）'#'仅 Wi-Fi 中继 (wifi_only)'#g" \
+            -e "s#'蜂窝数据（阻断 Wi-Fi）'#'仅流量卡 (cell_only)'#g" \
+            -e "s#'Wi-Fi 优先（双网自动热备）'#'Wi-Fi 中继优先 (wifi_first)'#g" \
+            -e "s#'流量卡优先（双网自动热备）'#'流量卡优先 (cell_first)'#g" \
+            -e "s#'出口已切换至蜂窝数据，#'出口已切换至「仅流量卡 (cell_only)」，#g" \
+            -e "s#'出口已切换至 Wi-Fi 中继，#'出口已切换至「仅 Wi-Fi 中继 (wifi_only)」，#g" \
+            -e "s#'已无极切换至蜂窝数据（Wi-Fi 上行已软件阻断）'#'已无极切换至「仅流量卡 (cell_only)」（Wi-Fi 上行已软件阻断）'#g" \
+            -e "s#'已无极切换至 Wi-Fi 中继（蜂窝已软件阻断）'#'已无极切换至「仅 Wi-Fi 中继 (wifi_only)」（蜂窝已软件阻断）'#g" \
+            "$REPEATER_JS"
+        logger -t f50pro-local "companion: patched $REPEATER_JS (mode labels)" || true
+    fi
+fi
+
+KEYS_JS=/www/luci-static/resources/view/system/f50pro-keys.js
+if [ -f "$KEYS_JS" ]; then
+    if grep -qE "live\.data_mode === 'wifi_only' \? '纯 Wi-Fi 中继'|'纯 Wi-Fi 中继'|'纯 SIM 流量'|切换至纯 Wi-Fi 中继|切换至纯 SIM 流量" "$KEYS_JS"; then
+        sed -i \
+            -e "s#live\.data_mode === 'wifi_only' ? '纯 Wi-Fi 中继' : (live\.data_mode === 'cell_only' ? '纯 SIM 卡流量' : (live\.data_mode || '--'))#({ wifi_only: '仅 Wi-Fi 中继 (wifi_only)', cell_only: '仅流量卡 (cell_only)', wifi_first: 'Wi-Fi 中继优先 (wifi_first)', cell_first: '流量卡优先 (cell_first)' }[live.data_mode] || live.data_mode || '--')#g" \
+            -e "s#'纯 Wi-Fi 中继'#'仅 Wi-Fi 中继 (wifi_only)'#g" \
+            -e "s#'纯 SIM 流量'#'仅流量卡 (cell_only)'#g" \
+            -e "s#切换至纯 Wi-Fi 中继#切换至「仅 Wi-Fi 中继 (wifi_only)」#g" \
+            -e "s#切换至纯 SIM 流量#切换至「仅流量卡 (cell_only)」#g" \
+            "$KEYS_JS"
+        logger -t f50pro-local "companion: patched $KEYS_JS (mode labels)" || true
+    fi
+fi
 
 # 高级运行看板：设备上未安装 f50pro-vowifi 时不要把默认数据卡预设误锁为「待核验」
 HOME_JS=/www/luci-static/resources/view/mu300/home.js
@@ -96,6 +136,20 @@ if [ -f "$HOME_JS" ] && ! grep -q "F50 companion vowifi-absent" "$HOME_JS" && gr
     { print }
     ' "$HOME_JS" > "$HOME_JS.tmp.$$" && chown 0:0 "$HOME_JS.tmp.$$" && chmod 644 "$HOME_JS.tmp.$$" && mv -f "$HOME_JS.tmp.$$" "$HOME_JS"
     grep -q "F50 companion vowifi-absent" "$HOME_JS" && logger -t f50pro-local "companion: patched $HOME_JS (vowifi-absent)" || true
+fi
+if [ -f "$HOME_JS" ]; then
+    if grep -qE 'data-mode="wifi_only">Wi-Fi 中继</button>|data-mode="cell_only">蜂窝数据</button>|纯 SIM 待连接|「纯 Wi-Fi 中继」|纯 Wi-Fi 中继中|已无极切换至 Wi-Fi 中继（蜂窝已软件阻断）|已无极切换至蜂窝数据（Wi-Fi 上行已软件阻断）' "$HOME_JS"; then
+        sed -i \
+            -e 's#data-mode="wifi_only">Wi-Fi 中继</button>#data-mode="wifi_only">仅 Wi-Fi 中继 (wifi_only)</button>#g' \
+            -e 's#data-mode="cell_only">蜂窝数据</button>#data-mode="cell_only">仅流量卡 (cell_only)</button>#g' \
+            -e "s#'纯 SIM 待连接'#'仅流量卡 · 待连接'#g" \
+            -e "s#「纯 Wi-Fi 中继」#「仅 Wi-Fi 中继 (wifi_only)」#g" \
+            -e "s#'纯 Wi-Fi 中继中'#'仅 Wi-Fi 中继 (wifi_only) 中'#g" \
+            -e "s#'已无极切换至 Wi-Fi 中继（蜂窝已软件阻断）'#'已无极切换至「仅 Wi-Fi 中继 (wifi_only)」（蜂窝已软件阻断）'#g" \
+            -e "s#'已无极切换至蜂窝数据（Wi-Fi 上行已软件阻断）'#'已无极切换至「仅流量卡 (cell_only)」（Wi-Fi 上行已软件阻断）'#g" \
+            "$HOME_JS"
+        logger -t f50pro-local "companion: patched $HOME_JS (mode labels)" || true
+    fi
 fi
 
 # 主题模板：所有高级页顶栏加「简洁 / 高级」切换（mode-toggle.js?v=4）

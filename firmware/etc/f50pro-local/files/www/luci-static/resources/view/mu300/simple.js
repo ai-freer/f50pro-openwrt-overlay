@@ -267,6 +267,15 @@ function devIcon(c) {
 	if (/mac|book|pc|laptop|desktop|win/.test(n)) return ICON.laptop;
 	return ICON.device;
 }
+var MODE_LABELS = {
+	cell_only: '仅流量卡 (cell_only)',
+	wifi_only: '仅 Wi-Fi 中继 (wifi_only)',
+	cell_first: '流量卡优先 (cell_first)',
+	wifi_first: 'Wi-Fi 中继优先 (wifi_first)'
+};
+function modeName(raw) {
+	return MODE_LABELS[raw] || raw || '未知';
+}
 function modeOf(m) {
 	return {
 		primary: (m === 'wifi_first' || m === 'wifi_only') ? 'wifi' : 'cell',
@@ -515,7 +524,7 @@ return view.extend({
 		var fbHtml = fb ? '<div class="fs-note">' + esc(fb.msg) +
 			(fb.mode ? ' <button type="button" class="fs-btn" data-act="revert-mode"' + (busy ? ' disabled' : '') + '>切回上一模式</button>' : '') + '</div>' : '';
 		this.q('mode').innerHTML =
-			'<h2>上网方式' + (busy ? ' <small>正在切换…</small>' : '') + '</h2>' +
+			'<h2>上网方式' + (busy ? ' <small>正在切换…</small>' : (up.mode ? ' <small>' + esc(modeName(up.mode)) + '</small>' : '')) + '</h2>' +
 			'<div class="fs-seg" role="group" aria-label="主用线路">' +
 			'<button type="button" data-act="primary" data-arg="cell" class="' + (m.primary === 'cell' ? 'on' : '') + '"' + (busy ? ' disabled' : '') + '>流量卡<small>用 SIM 卡上网</small></button>' +
 			'<button type="button" data-act="primary" data-arg="wifi" class="' + (m.primary === 'wifi' ? 'on' : '') + '"' + (busy ? ' disabled' : '') + '>Wi-Fi 中继<small>' +
@@ -957,11 +966,11 @@ return view.extend({
 			return;
 		}
 		var wifiConnected = !!(s.uplink && s.uplink.wifi && s.uplink.wifi.connected);
-		var modeLabel = ({ cell_first: '流量卡优先并自动切换', wifi_first: 'Wi-Fi 中继优先并自动切换', cell_only: '仅流量卡上网', wifi_only: '仅 Wi-Fi 中继上网' })[mode] || mode;
+		var modeLabel = modeName(mode);
 		var ask = skipConfirm ? Promise.resolve(true)
 			: (mode === 'wifi_only' && !wifiConnected)
-				? M.confirmBox('上级 Wi-Fi 当前未连接，仍要切到仅 Wi-Fi？',
-					'现在没有连上上级 Wi-Fi，切成「仅 Wi-Fi 中继上网」后设备会立即断网，且不会自动切回流量卡。建议开启断线自动切换或取消。',
+				? M.confirmBox('上级 Wi-Fi 当前未连接，仍要切到「' + modeLabel + '」？',
+					'现在没有连上上级 Wi-Fi，切成「' + modeLabel + '」后设备会立即断网，且不会自动切回流量卡。建议开启断线自动切换或取消。',
 					{ okText: '仍要切换', danger: true })
 				: M.confirmBox('切换为「' + modeLabel + '」？',
 					'切换出口会影响所有已连接设备，当前连接可能短暂中断。',

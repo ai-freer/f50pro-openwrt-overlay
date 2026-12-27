@@ -2687,6 +2687,16 @@ apply_data_mode_internal() {
         clear_sipa_default_routes
         sync_active_resolv wwan
         route_lock_release
+        ubus call network reload >/dev/null 2>&1 9>&- || true
+        if route_lock_acquire; then
+            if [ "$(cat "$MODE_FILE" 2>/dev/null || true)" = "wifi_only" ]; then
+                ip -4 route replace default via "$wwan_gw" dev "$wwan_dev" src "$wwan_ip" metric 10 2>/dev/null || \
+                    ip -4 route replace default via "$wwan_gw" dev "$wwan_dev" metric 10 2>/dev/null || true
+                clear_sipa_default_routes
+                sync_active_resolv wwan
+            fi
+            route_lock_release
+        fi
         /etc/init.d/packet_steering reload >/dev/null 2>&1 9>&- || true
         notify_vowifi_uplink_cutover
 
@@ -2793,8 +2803,16 @@ apply_data_mode_internal() {
         clear_sta_default_routes
         sync_active_resolv wan
         route_lock_release
+        ubus call network reload >/dev/null 2>&1 9>&- || true
         ubus call network.interface.wan renew >/dev/null 2>&1 9>&- || true
         ensure_cell_default_route "$wan_dev"
+        if route_lock_acquire; then
+            if [ "$(cat "$MODE_FILE" 2>/dev/null || true)" = "cell_only" ]; then
+                clear_sta_default_routes
+                sync_active_resolv wan
+            fi
+            route_lock_release
+        fi
         /etc/init.d/packet_steering reload >/dev/null 2>&1 9>&- || true
         iw dev phy0-sta0 set power_save on >/dev/null 2>&1 || true
         notify_vowifi_uplink_cutover
@@ -3253,7 +3271,7 @@ act_data_mode_set() {
     [ "$quiet_led" = "1" ] || led_anim_start net double_yellow 25
     if ! apply_data_mode_internal "cell_only"; then
         [ "$quiet_led" = "1" ] || led_anim_stop
-        mode_refuse "${LAST_MODE_ERR_CODE:-apply_failed}" "${LAST_MODE_ERR_MSG:-应用蜂窝数据出口模式失败，请重试}" "$quiet_led"
+        mode_refuse "${LAST_MODE_ERR_CODE:-apply_failed}" "${LAST_MODE_ERR_MSG:-切换至「仅流量卡 (cell_only)」失败，请重试}" "$quiet_led"
         return $?
     fi
     [ "$quiet_led" = "1" ] || { led_anim_wait_min_sec 2; led_anim_stop; }
@@ -3267,7 +3285,7 @@ act_data_mode_toggle() {
         [ "$quiet_led" = "1" ] || led_anim_start net double_yellow 15
         if ! apply_dual_uplink_mode cell_first; then
             [ "$quiet_led" = "1" ] || led_anim_stop
-            mode_refuse "apply_failed" "切换回流量卡优先模式失败，请重试" "$quiet_led"
+            mode_refuse "apply_failed" "切换至「流量卡优先 (cell_first)」失败，请重试" "$quiet_led"
             return $?
         fi
         [ "$quiet_led" = "1" ] || { led_anim_wait_min_sec 2; led_anim_stop; }
@@ -3277,13 +3295,13 @@ act_data_mode_toggle() {
     if [ "$cur_mode" = "cell_first" ]; then
         sta_ssid="$(uci -q get wireless.wwan_sta.ssid || true)"
         if [ -z "$sta_ssid" ]; then
-            mode_refuse "no_sta_ssid" "尚未配置上级中继 Wi-Fi，请先在「无线中继」页面连接热点" "$quiet_led"
+            mode_refuse "no_sta_ssid" "尚未配置上级中继 Wi-Fi，请先在「Wi-Fi 中继」页面连接热点" "$quiet_led"
             return $?
         fi
         [ "$quiet_led" = "1" ] || led_anim_start net double_yellow 20
         if ! apply_dual_uplink_mode wifi_first; then
             [ "$quiet_led" = "1" ] || led_anim_stop
-            mode_refuse "apply_failed" "切换至 Wi-Fi 中继优先模式失败，请重试" "$quiet_led"
+            mode_refuse "apply_failed" "切换至「Wi-Fi 中继优先 (wifi_first)」失败，请重试" "$quiet_led"
             return $?
         fi
         i=0

@@ -542,4 +542,76 @@ RECON_MODE="$(sh "$WRAP_RECON" | tail -n 1)"
 [ "$RECON_MODE" = "cell_first" ] || fail "case11: expected cell_first after reconcile, got $RECON_MODE"
 echo "PASS case 11: reconcile_persisted_mode_with_uci clears stale wifi_only mode file after power cut"
 
-echo "ALL WIFI_FIRST IPV6 TESTS PASSED (11/11)"
+# Case 12: wifi_only + peer ifdown (wan) restores resolv.conf.auto from wwan inactive.dns-server
+RESOLV_DIR="$TMP/resolv.conf.d"
+mkdir -p "$RESOLV_DIR"
+printf '# Interface wwan\n' > "$RESOLV_DIR/resolv.conf.auto"
+DISPATCH_RES="$TMP/f50pro-key-dispatch-resolv.sh"
+sed "s|/tmp/resolv.conf.d|$RESOLV_DIR|g" "$DISPATCH" > "$DISPATCH_RES"
+chmod 755 "$DISPATCH_RES"
+echo "wifi_only" > "$F50PRO_MODE_FILE"
+cat > "$STATE/wwan_status.json" <<'EOF'
+{"up":true,"l3_device":"phy0-sta0","ipv4-address":[{"address":"198.51.100.34"}],"dns-server":[],"inactive":{"dns-server":["198.51.100.53"],"route":[{"target":"0.0.0.0","mask":0,"nexthop":"198.51.100.1"}]}}
+EOF
+cat > "$MOCK_BIN/ubus" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-t" ]; then shift 2; fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network.interface.wan" ] && [ "${3:-}" = "status" ]; then
+    [ -s "$MOCK_STATE/wan_status.json" ] && cat "$MOCK_STATE/wan_status.json" || exit 1
+    exit 0
+fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network.interface.wwan" ] && [ "${3:-}" = "status" ]; then
+    [ -s "$MOCK_STATE/wwan_status.json" ] && cat "$MOCK_STATE/wwan_status.json" || exit 1
+    exit 0
+fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network.interface.wan" ] && [ "${3:-}" = "renew" ]; then
+    echo "ubus wan renew" >> "$MOCK_STATE/actions.log"
+    exit 0
+fi
+if [ "${1:-}" = "call" ] && [ "${2:-}" = "network" ] && [ "${3:-}" = "reload" ]; then
+    echo "ubus network reload" >> "$MOCK_STATE/actions.log"
+    exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/ubus"
+cat > "$MOCK_BIN/ucode" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-e" ]; then
+    shift
+    script="$1"
+    shift
+    exec python3 - "$script" "$@" <<'PY'
+import json, os, re, sys
+script = sys.argv[1]
+if "resolv.conf.auto" in script:
+    st = json.loads(sys.argv[2] or "{}")
+    iface = sys.argv[3]
+    dns = []
+    for arr in (st.get("dns-server"), (st.get("inactive") or {}).get("dns-server")):
+        if not dns and isinstance(arr, list):
+            for x in arr:
+                if isinstance(x, str) and x and x not in dns:
+                    dns.append(x)
+    if not dns:
+        sys.exit(0)
+    m = re.search(r'writefile\("([^"]+/resolv\.conf\.auto\.tmp)"', script)
+    target_tmp = m.group(1)
+    target = target_tmp[:-4]
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    body = f"# Interface {iface}\n" + "".join(f"nameserver {d}\n" for d in dns)
+    with open(target_tmp, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.replace(target_tmp, target)
+    sys.exit(0)
+sys.exit(0)
+PY
+fi
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/ucode"
+ACTION=ifdown INTERFACE=wan F50PRO_KEY_DISPATCH="$DISPATCH_RES" sh "$HOTPLUG_SRC"
+grep -q '^nameserver 198\.51\.100\.53$' "$RESOLV_DIR/resolv.conf.auto" || fail "case12: expected resolv.conf.auto restored from inactive.dns-server, got: $(cat "$RESOLV_DIR/resolv.conf.auto")"
+echo "PASS case 12: wifi_only peer ifdown (wan) restores resolv.conf.auto from wwan inactive.dns-server"
+
+echo "ALL WIFI_FIRST IPV6 TESTS PASSED (12/12)"

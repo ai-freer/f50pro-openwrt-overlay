@@ -32,8 +32,15 @@ case "$mode" in
         ;;
 esac
 
-# Exclusive modes only act on ifup/ifupdate
-[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+# Exclusive modes act on ifup/ifupdate, and on peer ifdown to keep resolv.conf.auto populated
+if [ "$ACTION" = "ifdown" ]; then
+    case "$mode:$INTERFACE" in
+        wifi_only:wan|wifi_only:wan6|cell_only:wwan|cell_only:wwan6|cell_only:wwan_6) ;;
+        *) exit 0 ;;
+    esac
+elif [ "$ACTION" != "ifup" ] && [ "$ACTION" != "ifupdate" ]; then
+    exit 0
+fi
 
 # Serialize with f50pro-key-dispatch.sh. The dispatcher holds this short lock only
 # around "set default routes -> write /etc/f50pro-data-mode -> strip the old link ->
@@ -54,6 +61,20 @@ fi
 # cell_only switch committed while this event was queued).
 mode=""
 [ -f "$MODE_PERSIST" ] && mode="$(cat "$MODE_PERSIST" 2>/dev/null || true)"
+
+if [ "$ACTION" = "ifdown" ]; then
+    case "$mode:$INTERFACE" in
+        wifi_only:wan|wifi_only:wan6)
+            "$KEY_DISPATCH" sync-resolv wwan >/dev/null 2>&1 7>&- || true
+            ;;
+        cell_only:wwan|cell_only:wwan6|cell_only:wwan_6)
+            "$KEY_DISPATCH" sync-resolv wan >/dev/null 2>&1 7>&- || true
+            ;;
+    esac
+    flock -u 7 2>/dev/null || true
+    exec 7>&-
+    exit 0
+fi
 
 # Delete only routes that exist. An empty flush still emits netlink traffic that
 # mu300cell-v6.sh's route monitor turns into another netifd update/ifupdate.

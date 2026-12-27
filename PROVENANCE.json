@@ -134,7 +134,7 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "288fe0a542482214d860c22786f637c8f232d6f0d4b75a78031ced32eded8a36",
+      "sha256": "23a10e8c7ae480e9c2194a192747c6094d6808f876a2a79ead52f9dafe5aec62",
       "fragment": "LuCI page and theme template matches and replacement fragments"
     },
     "firmware/etc/f50pro-local/apply.sh": {
@@ -150,7 +150,7 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "82217b47d6a7e705f61cc83e7d036e7e5ddaa03ee1679af0c38cc8541ac9acd7",
+      "sha256": "7a7e25d67e1e8cc4f8feac079a73444e3c2db436b142867406601dfae4ac1702",
       "image_path": "/openwrt/etc/hotplug.d/iface/97-f50pro-data-mode",
       "base_sha256": "4c231cc89380d7fe75a46ee36f326fc41ac60643f429b2a4a549791f002ae3f1",
       "component": "keys-led",
@@ -293,7 +293,7 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "62f174ce1722444931e87346c58534e2d7e5ae54e5b74373c98c6e35de9f197c",
+      "sha256": "3e47fe65c536f97de385f87e47654d14904d475beebaaf5b40534dbf46e4c4a3",
       "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
       "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
       "component": "keys-led",
@@ -545,7 +545,7 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "27c16efb6372f38e54992bbf49d478b36fbce8f49ae169fac2fee0ff3e024579",
+      "sha256": "f8f7ad92dfe5151e5f8437a0a7d352908b5ceb553d0a7180313e152f04cbc982",
       "fragment": "theme-f50v3 2.2.45 header.ut, three theme selector SVGs"
     },
     "firmware/tests/run-all.sh": {
@@ -602,7 +602,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "1349990672e0e48719d2b82f40e286e0c7d792583ef7c5699ed0f2f2b54ae597"
+      "sha256": "a4ab4e40f7ea53f3ec591c7b7fcef18204d80404a90d9f478a1d21cad0d706e4"
     },
     "firmware/tests/test-site-defaults.py": {
       "scope": "offline tests or synthetic data",
@@ -616,7 +616,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "841648bb4d80972311dc888ed17d9c0f138e3f6ba66dff3b74c09cecdb9431b7"
+      "sha256": "5706f32f86f801b5aa8c1a9d4736d6389cdf5282c4ae85f2e4fa7dcdb594ccfa"
     },
     "firmware/tests/ucode-sim.js": {
       "scope": "offline tests or synthetic data",

@@ -250,9 +250,12 @@ function makeView({ rpcImpl, confirmBox = async () => true, toast = () => {}, Si
       rpcImpl: async ({ method }, mode) => { rpcModes.push({ method, mode }); return { ok: 1 }; }
     });
     o._sum = { uplink: { mode: 'cell_first', wifi: { ssid: 'Hotel', connected: false } } };
+    o.paintMode(o._sum);
+    assert(o._els.mode.innerHTML.includes('流量卡优先 (cell_first)'), 'expected unified mode label in paintMode');
     o.setMode('wifi', false); // wifi_only while disconnected
     await new Promise(r => setTimeout(r, 10));
     assert.strictEqual(confirms.length, 1);
+    assert(confirms[0].title.includes('仅 Wi-Fi 中继 (wifi_only)'), 'expected unified mode label in confirm title');
     assert.strictEqual(confirms[0].opts.danger, true);
     assert.strictEqual(rpcModes.length, 0, 'cancelled wifi_only must not invoke RPC');
 
