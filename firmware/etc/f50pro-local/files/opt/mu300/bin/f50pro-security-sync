@@ -18,8 +18,6 @@ OC_CONFIG="${F50PRO_OC_CONFIG:-/etc/config/openclash}"
 GADGET_DIR="${F50PRO_GADGET_DIR:-/sys/kernel/config/usb_gadget}"
 STATE_DIR="${F50PRO_STATE_DIR:-/var/run}"
 PENDING="$STATE_DIR/f50pro-security.pending"
-SERVICES_PENDING="$STATE_DIR/f50pro-services.pending"
-ZONE_PENDING="$STATE_DIR/f50pro-zone.pending"
 # Reserved placeholder for an empty allow list: only the local bit is set.
 SENTINEL_MAC="$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 2 0 0 0 0 0)"
 BROADCAST_MAC="$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 255 255 255 255 255 255)"
@@ -40,123 +38,54 @@ oc_is_running() {
     pidof clash >/dev/null 2>&1 || pidof clash_meta >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1
 }
 
-log_live() {
-    ps w | grep -Eq '/sbin/[l]ogd[[:space:]]+-S[[:space:]]+1024([[:space:]]|$)'
-}
+sync_system_services() {
+    # 1. logd ring buffer: OpenWrt logd reads log_size / log_buffer_size (1024 KiB)
+    if command -v uci >/dev/null 2>&1; then
+        cur_log_size="$(uci -q get system.@system[0].log_size || true)"
+        cur_log_buf="$(uci -q get system.@system[0].log_buffer_size || true)"
+        if [ "$cur_log_size" != "1024" ] || [ "$cur_log_buf" != "1024" ]; then
+            uci set system.@system[0].log_size='1024'
+            uci set system.@system[0].log_buffer_size='1024'
+            uci commit system
+            log_msg "updated system log_size/log_buffer_size to 1024 KiB"
+        fi
+        if [ -x "$INIT_DIR/log" ] && ! ps w 2>/dev/null | grep -q '/sbin/[l]ogd -S 1024'; then
+            "$INIT_DIR/log" restart 8>&- 9>&- >/dev/null 2>&1 || true
+            log_msg "restarted logd to apply -S 1024"
+        fi
 
-https_live() {
-    # Never send requests to arbitrary configured hosts or follow a redirect.
-    # Return 2 for unreadable or unsupported listeners: don't reload blindly.
-    listeners=$(uci -q get uhttpd.main.listen_http) || return 2
-    set -f
-    set -- $listeners
-    set +f
-    [ "$#" -gt 0 ] || return 2
-    for listener in "$@"; do
-        case "$listener" in
-            0.0.0.0:*|127.0.0.1:*) host=127.0.0.1 ;;
-            '[::]:'*|'[::1]:'*) host='[::1]' ;;
-            *[!0-9]*) return 2 ;;
-            *) host=127.0.0.1 ;;
-        esac
-        http_port="${listener#*:}"
-        case "$host" in '[::1]') http_port="${listener#*]:}" ;; esac
-        case "$http_port" in ''|*[!0-9]*) return 2 ;; esac
-        [ "$http_port" -ge 1 ] && [ "$http_port" -le 65535 ] || return 2
-        pidof uhttpd >/dev/null 2>&1 || return 1
-        redirect=$(curl -q -s --noproxy '*' --max-time 2 -o /dev/null \
-            -w '%{http_code} %{redirect_url}' "http://$host:$http_port/") || return 1
-        case "$redirect" in 30[1278]' https://'?* ) ;; *) return 1 ;; esac
-    done
-}
+        # 2a. Enforce HTTP -> HTTPS redirect on uhttpd
+        cur_redir="$(uci -q get uhttpd.main.redirect_https || true)"
+        if [ -n "$(uci -q get uhttpd.main || true)" ] && [ "$cur_redir" != "1" ]; then
+            uci set uhttpd.main.redirect_https='1'
+            uci commit uhttpd
+            if [ -x "$INIT_DIR/uhttpd" ]; then
+                "$INIT_DIR/uhttpd" reload 8>&- 9>&- >/dev/null 2>&1 || "$INIT_DIR/uhttpd" restart 8>&- 9>&- >/dev/null 2>&1 || true
+            fi
+            log_msg "enabled uhttpd redirect_https=1"
+        fi
 
-verify_system_services() {
-    if firewall_has tailscale_zone; then
-        [ "$(uci -q get firewall.tailscale_zone)" = zone ] || return 1
-        [ "$(uci -q get firewall.tailscale_zone.input)" = REJECT ] || return 1
-        [ "$(uci -q get firewall.tailscale_zone.forward)" = REJECT ] || return 1
-    fi
-    [ "$(uci -q get system.@system[0].log_size)" = 1024 ] || return 1
-    [ "$(uci -q get system.@system[0].log_buffer_size)" = 1024 ] || return 1
-    log_live || return 1
-    [ "$(uci -q get uhttpd.main)" = uhttpd ] || return 1
-    [ "$(uci -q get uhttpd.main.redirect_https)" = 1 ] || return 1
-    https_live
-}
-
-sync_log() {
-    cur_log_size="$(uci -q get system.@system[0].log_size || true)"
-    cur_log_buf="$(uci -q get system.@system[0].log_buffer_size || true)"
-    # UCI get also sees uncommitted writes. Retry failed commits explicitly.
-    if [ "$cur_log_size" != "1024" ] || [ "$cur_log_buf" != "1024" ] || [ -e "$SERVICES_PENDING.log" ]; then
-        : > "$SERVICES_PENDING.log" || return 1
-        uci set system.@system[0].log_size='1024' || return 1
-        uci set system.@system[0].log_buffer_size='1024' || return 1
-        uci commit system || return 1
-        rm -f "$SERVICES_PENDING.log" || return 1
-        log_msg "updated system log_size/log_buffer_size to 1024 KiB"
-    fi
-    log_live || "$INIT_DIR/log" restart 8>&- 9>&- >/dev/null 2>&1
-}
-
-sync_web() {
-    [ "$(uci -q get uhttpd.main)" = uhttpd ] || return 1
-    if [ "$(uci -q get uhttpd.main.redirect_https || true)" != 1 ] || [ -e "$SERVICES_PENDING.web" ]; then
-        : > "$SERVICES_PENDING.web" || return 1
-        uci set uhttpd.main.redirect_https='1' || return 1
-        uci commit uhttpd || return 1
-        rm -f "$SERVICES_PENDING.web" || return 1
-    elif https_live; then
-        return 0
-    else
-        [ "$?" -eq 1 ] || return 1
-    fi
-    "$INIT_DIR/uhttpd" reload 8>&- 9>&- >/dev/null 2>&1 ||
-        "$INIT_DIR/uhttpd" restart 8>&- 9>&- >/dev/null 2>&1
-}
-
-firewall_has() {
-    # Only section names are matched. Never interpret UCI values as shell.
-    case "
-$firewall_config" in
-        *"
-firewall.$1="*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-read_firewall() {
-    # A failed get is not evidence that a service was intentionally omitted.
-    firewall_config="$(uci -q show firewall)" || return 1
-    service_rules=""
-    for sec in ts_mac_service_web ts_mac_service_dns; do
-        firewall_has "$sec" || continue
-        [ "$(uci -q get "firewall.$sec")" = rule ] || return 1
-        service_rules="$service_rules $sec"
-    done
-}
-
-sync_zone() {
-    # Finish a previously committed change even if the last reload failed.
-    firewall_has tailscale_zone || { [ ! -e "$ZONE_PENDING" ]; return; }
-    [ "$(uci -q get firewall.tailscale_zone)" = zone ] || return 1
-    ts_in="$(uci -q get firewall.tailscale_zone.input || true)"
-    ts_fwd="$(uci -q get firewall.tailscale_zone.forward || true)"
-    ts_ping="$(uci -q get firewall.ts_allow_ping || true)"
-    if [ "$ts_in" != "REJECT" ] || [ "$ts_fwd" != "REJECT" ] || [ -z "$ts_ping" ] || [ -e "$ZONE_PENDING" ]; then
-        : > "$ZONE_PENDING" || return 1
-        uci set firewall.tailscale_zone.input='REJECT' || return 1
-        uci set firewall.tailscale_zone.forward='REJECT' || return 1
-        uci set firewall.ts_allow_ping='rule' || return 1
-        uci set firewall.ts_allow_ping.name='Allow-Tailscale-Ping' || return 1
-        uci set firewall.ts_allow_ping.src='tailscale' || return 1
-        uci set firewall.ts_allow_ping.proto='icmp' || return 1
-        uci set firewall.ts_allow_ping.icmp_type='echo-request' || return 1
-        uci set firewall.ts_allow_ping.target='ACCEPT' || return 1
-        uci commit firewall || return 1
-        "$INIT_DIR/firewall" reload 8>&- 9>&- >/dev/null 2>&1 || return 1
-        rm -f "$ZONE_PENDING" || return 1
-        log_msg "tightened firewall tailscale_zone input=REJECT with ping-only rule"
+        # 2b. Tighten Tailscale zone input to REJECT (allow ICMP echo-request only)
+        if [ -n "$(uci -q get firewall.tailscale_zone || true)" ]; then
+            ts_in="$(uci -q get firewall.tailscale_zone.input || true)"
+            ts_fwd="$(uci -q get firewall.tailscale_zone.forward || true)"
+            ts_ping="$(uci -q get firewall.ts_allow_ping || true)"
+            if [ "$ts_in" != "REJECT" ] || [ "$ts_fwd" != "REJECT" ] || [ -z "$ts_ping" ]; then
+                uci set firewall.tailscale_zone.input='REJECT'
+                uci set firewall.tailscale_zone.forward='REJECT'
+                uci set firewall.ts_allow_ping='rule'
+                uci set firewall.ts_allow_ping.name='Allow-Tailscale-Ping'
+                uci set firewall.ts_allow_ping.src='tailscale'
+                uci set firewall.ts_allow_ping.proto='icmp'
+                uci set firewall.ts_allow_ping.icmp_type='echo-request'
+                uci set firewall.ts_allow_ping.target='ACCEPT'
+                uci commit firewall
+                if [ -x "$INIT_DIR/firewall" ]; then
+                    "$INIT_DIR/firewall" reload 8>&- 9>&- >/dev/null 2>&1
+                fi
+                log_msg "tightened firewall tailscale_zone input=REJECT with ping-only rule"
+            fi
+        fi
     fi
 }
 
@@ -251,18 +180,15 @@ members() {
 
 verify_home() {
     expected_home="$(members "$real_trusted_macs")"
-    set --
-    if firewall_has ts_mac_service_web; then
-        port="$(uci -q get firewall.ts_mac_service_web.dest_port)" || return 1
-        case "$port" in ''|*[!0-9]*) return 1 ;; esac
-        [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
-        set -- "tcp dport $port"
-    fi
-    if firewall_has ts_mac_service_dns; then
+    [ -n "$(uci -q get firewall.ts_mac_service_web || true)" ] || return 0
+    port="$(uci -q get firewall.ts_mac_service_web.dest_port)" || return 1
+    case "$port" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    rules="$(nft -n list chain inet fw4 forward_lan)" || return 1
+    set -- "tcp dport $port"
+    if [ -n "$(uci -q get firewall.ts_mac_service_dns || true)" ]; then
         set -- "$@" 'tcp dport 53' 'udp dport 53'
     fi
-    [ "$#" -gt 0 ] || return 0
-    rules="$(nft -n list chain inet fw4 forward_lan)" || return 1
     for spec in "$@"; do
         line="$(printf '%s\n' "$rules" | grep -F "$spec " | grep -F 'jump accept_to_tailscale')" || return 1
         [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || return 1
@@ -272,8 +198,6 @@ verify_home() {
 }
 
 verify_policy() {
-    [ ! -e "$PENDING.openclash" ] && [ ! -e "$PENDING.firewall" ] || return 1
-    read_firewall || return 1
     expected="$(members "$all_trusted_macs")"
     for table in 'bridge f50pro_guest_bridge' 'inet f50pro_guest_guard'; do
         actual="$(nft list set $table trusted_macs)" || return 1
@@ -295,7 +219,9 @@ verify_policy() {
             return 1
         fi
     fi
-    for sec in $service_rules; do
+    [ -n "$(uci -q get firewall.ts_mac_service_web || true)" ] || return 0
+    for sec in ts_mac_service_web ts_mac_service_dns; do
+        [ -n "$(uci -q get firewall.$sec || true)" ] || continue
         actual="$(uci -q get firewall.$sec.src_mac)" || return 1
         [ "$(members "$actual")" = "$(members "$real_trusted_macs")" ] || return 1
     done
@@ -370,6 +296,7 @@ EOF
 }
 
 sync_trusted_whitelist() {
+    install_guards
     # Sync OpenClash to native MAC whitelist mode (lan_ac_mode=1 + lan_ac_white_macs)
     if command -v uci >/dev/null 2>&1 && [ -f "$OC_CONFIG" ]; then
         cur_mode="$(uci -q get openclash.config.lan_ac_mode || true)"
@@ -377,9 +304,7 @@ sync_trusted_whitelist() {
         cur_white="$(uci -q get openclash.config.lan_ac_white_macs || true)"
         cur_norm="$(printf '%s\n' "$cur_white" | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
         want_norm="$(printf '%s\n' "$all_trusted_macs" | xargs 2>/dev/null || true)"
-        if [ "$cur_mode" != "1" ] || [ -n "$cur_black" ] || [ "$cur_norm" != "$want_norm" ] || [ -e "$PENDING.openclash" ]; then
-            # Keep the marker until commit succeeds. UCI get sees staged writes.
-            : > "$PENDING.openclash"
+        if [ "$cur_mode" != "1" ] || [ -n "$cur_black" ] || [ "$cur_norm" != "$want_norm" ]; then
             uci set openclash.config.lan_ac_mode='1'
             uci -q delete openclash.config.lan_ac_black_macs || true
             uci -q delete openclash.config.lan_ac_white_macs || true
@@ -387,7 +312,6 @@ sync_trusted_whitelist() {
                 uci add_list openclash.config.lan_ac_white_macs="$m"
             done
             uci commit openclash
-            rm -f "$PENDING.openclash"
             log_msg "synced openclash lan_ac_mode=1 and lan_ac_white_macs"
         fi
     fi
@@ -404,22 +328,27 @@ EOF
 
     # Sync optional Tailscale service firewall MAC whitelist (web + DNS)
     fw_changed=0
-    if [ -e "$PENDING.firewall" ]; then fw_changed=1; fi
-    for sec in $service_rules; do
-        cur_ts="$(uci -q get firewall.$sec.src_mac || true)"
-        if [ "$(members "$cur_ts")" != "$(members "$real_trusted_macs")" ]; then
-            : > "$PENDING.firewall"
-            uci -q delete "firewall.$sec.src_mac" || true
+    if command -v uci >/dev/null 2>&1 && [ -n "$real_trusted_macs" ] && [ -n "$(uci -q get firewall.ts_mac_service_web || true)" ]; then
+        cur_ts_web="$(uci -q get firewall.ts_mac_service_web.src_mac || true)"
+        cur_ts_dns="$(uci -q get firewall.ts_mac_service_dns.src_mac || true)"
+        web_norm="$(printf '%s\n' "$cur_ts_web" | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
+        dns_norm="$(printf '%s\n' "$cur_ts_dns" | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
+        want_ts_norm="$(printf '%s\n' "$real_trusted_macs" | xargs 2>/dev/null || true)"
+        if [ "$web_norm" != "$want_ts_norm" ] || { [ -n "$(uci -q get firewall.ts_mac_service_dns || true)" ] && [ "$dns_norm" != "$want_ts_norm" ]; }; then
+            uci -q delete firewall.ts_mac_service_web.src_mac || true
             for m in $real_trusted_macs; do
-                uci add_list "firewall.$sec.src_mac=$m"
+                uci add_list firewall.ts_mac_service_web.src_mac="$m"
             done
+            if [ -n "$(uci -q get firewall.ts_mac_service_dns || true)" ]; then
+                uci -q delete firewall.ts_mac_service_dns.src_mac || true
+                for m in $real_trusted_macs; do
+                    uci add_list firewall.ts_mac_service_dns.src_mac="$m"
+                done
+            fi
+            uci commit firewall
             fw_changed=1
+            log_msg "synced Tailscale service firewall src_mac whitelist"
         fi
-    done
-    if [ "$fw_changed" = 1 ]; then
-        uci commit firewall
-        rm -f "$PENDING.firewall"
-        log_msg "committed Tailscale service allowlists"
     fi
 
     # Don't reload for an unreadable ruleset. Allow one extra reload for a
@@ -444,8 +373,6 @@ EOF
 if [ "$MODE" = "--verify" ]; then
     read_expected
     verify_policy
-    verify_system_services
-    [ ! -e "$SERVICES_PENDING" ]
     exit 0
 fi
 umask 077
@@ -459,6 +386,9 @@ exec 9>"$STATE_DIR/f50pro-security.lock"
 flock -n 9 || exit 1
 : > "$PENDING"
 trap 'log_msg "WARN: trusted device policy not verified"' EXIT
+if [ "$MODE" = "--all" ]; then
+    sync_system_services
+fi
 if ! read_expected; then
     # Keep existing guards. On a cold boot protect LAN before returning an error.
     if ! nft list set bridge f50pro_guest_bridge trusted_macs >/dev/null 2>&1 ||
@@ -468,25 +398,8 @@ if ! read_expected; then
     fi
     exit 1
 fi
-install_guards
-read_firewall
-SYSTEM_FAILED=0
-if [ "$MODE" = "--all" ]; then
-    # Logging or management failures must not postpone guest isolation.
-    : > "$SERVICES_PENDING"
-    sync_log || SYSTEM_FAILED=1
-    sync_web || SYSTEM_FAILED=1
-    sync_zone || SYSTEM_FAILED=1
-fi
 sync_trusted_whitelist
 verify_policy
 rm -f "$PENDING" "$PENDING.retried"
 trap - EXIT
-if [ "$MODE" = "--all" ]; then
-    if [ "$SYSTEM_FAILED" != 0 ] || ! { verify_system_services || { sleep 1; verify_system_services; }; }; then
-        log_msg "ERROR: system services not verified"
-        exit 1
-    fi
-    rm -f "$SERVICES_PENDING"
-fi
 exit 0

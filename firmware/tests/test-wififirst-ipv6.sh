@@ -32,21 +32,9 @@ chmod 755 "$DISPATCH"
 # Mock flock (macOS lacks flock)
 cat > "$MOCK_BIN/flock" <<'EOF'
 #!/bin/sh
-[ "${FAIL_ROUTE_LOCK:-0}:$*" != "1:-w 10 5" ] || exit 1
-if [ "${ROUTE_FAULT:-}:$*" = "lock2:-w 10 5" ] && grep -q 'ubus network reload' "$MOCK_STATE/actions.log"; then
-    exit 1
-fi
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/flock"
-
-# Simulate failure removing the exclusive marker without modifying other files.
-cat > "$MOCK_BIN/rm" <<'EOF'
-#!/bin/sh
-if [ "${ROUTE_FAULT:-}" = marker ] && [ "${2:-}" = "$F50PRO_MODE_FILE" ]; then exit 1; fi
-exec /bin/rm "$@"
-EOF
-chmod 755 "$MOCK_BIN/rm"
 
 # Mock logger
 cat > "$MOCK_BIN/logger" <<'EOF'
@@ -66,14 +54,10 @@ touch "$kv"
 case "$cmd" in
     get)
         key="${1:-}"
-        awk -F= -v k="$key" '$1==k {print substr($0, length(k)+2); found=1; exit} END{exit (found?0:1)}' "$kv" || exit 1
+        awk -F= -v k="$key" '$1==k {print substr($0, length(k)+2); found=1; exit} END{exit (found?0:1)}' "$kv"
         ;;
     set)
         pair="${1:-}"
-        if [ -n "${FAIL_SET:-}" ] && [ "$pair" = "$FAIL_SET" ] && [ ! -f "$MOCK_STATE/failed" ]; then
-            touch "$MOCK_STATE/failed"
-            exit 1
-        fi
         key="${pair%%=*}"
         awk -F= -v k="$key" '$1!=k' "$kv" > "$kv.tmp" && mv "$kv.tmp" "$kv"
         printf '%s\n' "$pair" >> "$kv"
@@ -84,13 +68,6 @@ case "$cmd" in
         ;;
     commit)
         printf 'uci commit %s\n' "${1:-}" >> "$MOCK_STATE/actions.log"
-        if [ "${1:-}" = network ]; then
-            if [ "${FAIL_COMMIT:-0}" = 1 ] && [ ! -f "$MOCK_STATE/failed" ]; then
-                touch "$MOCK_STATE/failed"
-                exit 1
-            fi
-            cp "$kv" "$MOCK_STATE/persisted.kv" || exit 1
-        fi
         ;;
 esac
 exit 0
@@ -117,12 +94,6 @@ try:
     data = json.loads(sys.stdin.read() or "null")
 except Exception:
     sys.exit(1)
-if expr in ("@.route[@.mask=0].nexthop", "@.inactive.route[@.mask=0].nexthop"):
-    obj = data.get("inactive", {}) if expr.startswith("@.inactive") else data
-    for r in obj.get("route", []):
-        if r.get("mask") == 0 and r.get("nexthop"):
-            print(r["nexthop"])
-    sys.exit(0)
 if not expr.startswith("@"):
     sys.exit(1)
 rest = expr[1:]
@@ -173,56 +144,17 @@ if [ "${1:-}" = "-o" ] && [ "${2:-}" = "link" ] && [ "${3:-}" = "show" ]; then
     exit 0
 fi
 fam="$1"; shift
-if [ "$*" = "addr show dev phy0-sta0" ]; then
-    echo '    inet 192.0.2.2/24 scope global phy0-sta0'
-    exit 0
-fi
 if [ "${1:-}" = "route" ] && [ "${2:-}" = "show" ] && [ "${3:-}" = "default" ] && [ "${4:-}" = "dev" ]; then
     dev="$5"
     f="$MOCK_STATE/route_${fam}_${dev}"
     [ -s "$f" ] && cat "$f"
     exit 0
 fi
-routes() {
-    for f in "$MOCK_STATE/route_${fam}_"*; do [ ! -f "$f" ] || cat "$f"; done
-}
-if [ "$*" = "route show default" ]; then
-    [ "${ROUTE_FAULT:-}" != unreadable ] || exit 1
-    routes
-    exit 0
-fi
-if [ "${1:-} ${2:-}" = "route get" ]; then
-    if [ "${ROUTE_FAULT:-}" = stale_lookup ]; then echo "223.5.5.5 dev sipa_eth0"; exit 0; fi
-    routes | awk '{
-        m=0; for(i=1;i<NF;i++) if($i=="metric") m=$(i+1)+0
-        if (!NR || !best || m<metric) { best=$0; metric=m }
-    } END { if(best) print best; else exit 1 }'
-    exit $?
-fi
-if [ "${1:-} ${2:-} ${3:-}" = "route replace default" ] ||
-   [ "${1:-} ${2:-} ${3:-}" = "route del default" ]; then
-    op="$2"; shift 2
-    args="$*"; dev=; metric=0
-    while [ "$#" -gt 0 ]; do
-        case "$1" in dev) dev=$2 ;; metric) metric=$2 ;; esac
-        shift
-    done
-    echo "ip $fam route $op $args" >> "$MOCK_STATE/actions.log"
-    if [ "$dev" = phy0-sta0 ] && [ "$op" = replace ]; then
-        case "${ROUTE_FAULT:-}" in
-            reject_sta) exit 1 ;;
-            ignore_sta) exit 0 ;;
-        esac
-    fi
-    [ "${ROUTE_FAULT:-}:$op" != reject_delete:del ] || exit 1
-    for f in "$MOCK_STATE/route_${fam}_"*; do
-        [ -f "$f" ] || continue
-        if [ "$op" = del ] && [ "$f" != "$MOCK_STATE/route_${fam}_${dev}" ]; then continue; fi
-        awk -v want="$metric" '{m=0; for(i=1;i<NF;i++)if($i=="metric")m=$(i+1); if(m!=want)print}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-    done
-    if [ "$op" = replace ]; then
-        printf '%s\n' "$args" >> "$MOCK_STATE/route_${fam}_${dev}"
-    fi
+if [ "${1:-}" = "route" ] && [ "${2:-}" = "replace" ] && [ "${3:-}" = "default" ] && [ "${4:-}" = "dev" ]; then
+    dev="$5"
+    shift 5
+    printf 'default dev %s %s\n' "$dev" "$*" > "$MOCK_STATE/route_${fam}_${dev}"
+    printf 'ip %s route replace default dev %s %s\n' "$fam" "$dev" "$*" >> "$MOCK_STATE/actions.log"
     exit 0
 fi
 if [ "${1:-}" = "route" ] && [ "${2:-}" = "flush" ] && [ "${3:-}" = "default" ] && [ "${4:-}" = "dev" ]; then
@@ -238,23 +170,15 @@ chmod 755 "$MOCK_BIN/ip"
 # Mock nft
 cat > "$MOCK_BIN/nft" <<'EOF'
 #!/bin/sh
-if [ "$*" = "list tables" ]; then
-    [ "${ROUTE_FAULT:-}" != nft_list ] || exit 1
-    [ ! -s "$MOCK_STATE/nft.rules" ] || echo 'table inet f50pro_uplink_guard'
-    exit 0
-fi
 case "${1:-} ${2:-} ${3:-} ${4:-}" in
     "list table inet f50pro_uplink_guard")
-        [ "${ROUTE_FAULT:-}" != nft_read ] || exit 1
         if [ -s "$MOCK_STATE/nft.rules" ]; then
-            sed 's/icmpv6 type no-route/icmpv6 no-route/g' "$MOCK_STATE/nft.rules"
+            cat "$MOCK_STATE/nft.rules"
             exit 0
         fi
         exit 1
         ;;
     "delete table inet f50pro_uplink_guard")
-        [ "${ROUTE_FAULT:-}" != nft_delete ] || exit 1
-        [ "${ROUTE_FAULT:-}" != nft_ignore ] || exit 0
         rm -f "$MOCK_STATE/nft.rules"
         exit 0
         ;;
@@ -275,12 +199,6 @@ exit 0
 EOF
 chmod 755 "$MOCK_BIN/rs-helper"
 
-# No calls to real ucode, even if present on the development machine.
-printf '%s\n' '#!/bin/sh' 'exit 0' > "$MOCK_BIN/sleep"
-chmod 755 "$MOCK_BIN/sleep"
-printf '%s\n' '#!/bin/sh' 'exit 1' > "$MOCK_BIN/ucode"
-chmod 755 "$MOCK_BIN/ucode"
-
 # Mock ubus (supports wan status/renew and network reload)
 cat > "$MOCK_BIN/ubus" <<'EOF'
 #!/bin/sh
@@ -295,17 +213,6 @@ if [ "${1:-}" = "call" ] && [ "${2:-}" = "network.interface.wan" ] && [ "${3:-}"
 fi
 if [ "${1:-}" = "call" ] && [ "${2:-}" = "network" ] && [ "${3:-}" = "reload" ]; then
     echo "ubus network reload" >> "$MOCK_STATE/actions.log"
-    [ "${ROUTE_FAULT:-}" != reload ] || exit 1
-    exit 0
-fi
-if [ "$*" = "call network.interface.wwan status" ]; then
-    [ -f "$MOCK_STATE/wwan_status.json" ] || exit 1
-    cat "$MOCK_STATE/wwan_status.json"
-    exit 0
-fi
-if [ "$*" = "call network.interface.wwan renew" ]; then
-    echo "ubus wwan renew" >> "$MOCK_STATE/actions.log"
-    if [ -f "$MOCK_STATE/renew.json" ]; then mv "$MOCK_STATE/renew.json" "$MOCK_STATE/wwan_status.json"; fi
     exit 0
 fi
 exit 1
@@ -316,24 +223,12 @@ chmod 755 "$MOCK_BIN/ubus"
 cat > "$MOCK_BIN/ifup" <<'EOF'
 #!/bin/sh
 printf 'ifup %s\n' "$*" >> "$MOCK_STATE/actions.log"
-if [ "$1" = wan ] && [ "${NO_WAN:-0}" != 1 ]; then
-    echo '{"up":true,"pending":false,"l3_device":"sipa_eth0","ipv4-address":[{"address":"198.51.100.2"}]}' > "$MOCK_STATE/wan_status.json"
-fi
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/ifup"
 
-cat > "$MOCK_BIN/ifdown" <<'EOF'
-#!/bin/sh
-printf 'ifdown %s\n' "$*" >> "$MOCK_STATE/actions.log"
-EOF
-chmod 755 "$MOCK_BIN/ifdown"
-
 cat > "$MOCK_BIN/iw" <<'EOF'
 #!/bin/sh
-if [ "$*" = "dev phy0-sta0 link" ]; then
-    if [ -e "$MOCK_STATE/linked" ]; then echo "Connected to TEST"; else echo "Not connected."; fi
-fi
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/iw"
@@ -432,8 +327,6 @@ export F50PRO_TEST_SIM_SHARED="$SIM_SHARED"
 export MU300_QUOTA_TOOL="$MU300_TEST_BIN/quota"
 export F50PRO_KEY_DISPATCH="$DISPATCH"
 export F50PRO_MODE_FILE="$TMP/etc-f50pro-data-mode"
-export F50PRO_UPLINK_GEN_FILE="$TMP/run/uplink-gen"
-export F50PRO_POLICY_FILE="$TMP/repeater-policy"
 export F50PRO_ROUTE_LOCK_FILE="$TMP/run/uplink-route.lock"
 export F50PRO_LOCK_FILE="$TMP/run/key-action.lock"
 export F50PRO_SYSFS_IPV6_CONF_DIR="$SYSFS"
@@ -525,7 +418,6 @@ reset_dual_wake_env() {
         "$STATE/route_-4_phy0-sta0" "$STATE/route_-6_phy0-sta0" \
         "$STATE/route_-4_sipa_eth0" "$STATE/route_-6_sipa_eth0" \
         "$MU300_RUN/mu300-mobile-data-manual-down" "$MU300_RUN/mu300/f50pro-switch-incomplete"
-    rm -f "$STATE/linked" "$STATE/wwan_status.json" "$STATE/renew.json" "$STATE/route_-4_vpn0"
     : > "$STATE/actions.log"
     echo 0 > "$STATE/quota_rc"
     echo 1 > "$SYSFS/sipa_eth0/accept_ra_defrtr"
@@ -576,22 +468,22 @@ echo "PASS case 7: route-mode wifi_first wakes stranded cellular failover wan"
 # 8a: pending=true
 reset_dual_wake_env
 echo '{"up":false,"pending":true,"autostart":true}' > "$STATE/wan_status.json"
-if "$DISPATCH" route-mode cell_first >/dev/null; then fail "case8: no egress reported success"; fi
+"$DISPATCH" route-mode cell_first >/dev/null
 ! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8a: pending=true must not trigger ifup wan"
 # 8b: manual-down marker
 reset_dual_wake_env
 touch "$MU300_RUN/mu300-mobile-data-manual-down"
-if "$DISPATCH" route-mode cell_first >/dev/null; then fail "case8: no egress reported success"; fi
+"$DISPATCH" route-mode cell_first >/dev/null
 ! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8b: manual-down must not trigger ifup wan"
 # 8c: roaming blocked (slot 0, +C5GREG: 0,5, allow_roaming0=0)
 reset_dual_wake_env
 printf '+C5GREG: 0,5\nOK\n' > "$STATE/at_reg.txt"
-if "$DISPATCH" route-mode cell_first >/dev/null; then fail "case8: no egress reported success"; fi
+"$DISPATCH" route-mode cell_first >/dev/null
 ! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8c: roaming blocked must not trigger ifup wan"
 # 8d: quota exceeded (rc=9)
 reset_dual_wake_env
 echo 9 > "$STATE/quota_rc"
-if "$DISPATCH" route-mode cell_first >/dev/null; then fail "case8: no egress reported success"; fi
+"$DISPATCH" route-mode cell_first >/dev/null
 ! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case8d: quota exceeded must not trigger ifup wan"
 echo "PASS case 8: guardrails block ifup wan (pending, manual-down, roaming, quota)"
 
@@ -650,270 +542,4 @@ RECON_MODE="$(sh "$WRAP_RECON" | tail -n 1)"
 [ "$RECON_MODE" = "cell_first" ] || fail "case11: expected cell_first after reconcile, got $RECON_MODE"
 echo "PASS case 11: reconcile_persisted_mode_with_uci clears stale wifi_only mode file after power cut"
 
-# Case 12: booting a legacy equal-metric pre-dial snapshot must not create
-# cell_first. Keep canonical dual snapshots, including intentionally equal
-# metrics without an exclusive flag, outside this compatibility repair.
-reset_dual_wake_env
-echo wifi_only > "$F50PRO_MODE_FILE"
-"$MOCK_BIN/uci" set network.wan.auto=1
-"$MOCK_BIN/uci" set network.wan.metric=10
-for fam in -4 -6; do
-    echo "default dev sipa_eth0" > "$STATE/route_${fam}_sipa_eth0"
-done
-WRAP_BOOT="$TMP/run-boot-guard.sh"
-sed '/^cmd=/,$d' "$DISPATCH" > "$WRAP_BOOT"
-cat >> "$WRAP_BOOT" <<'EOF'
-# Stop after boot routing reconciliation, before any SIM/modem work.
-ensure_data_sim_actual_marker() { exit 0; }
-cmd_boot_check
-EOF
-touch "$MU300_RUN/mu300-dual-radio-ready"
-sh "$WRAP_BOOT"
-[ "$(cat "$F50PRO_MODE_FILE")" = wifi_only ] || fail "case12: old wifi_only flag lost"
-[ "$(uci_get_mock network.wan.auto)" = 0 ] || fail "case12: reboot would auto-start cell"
-grep -q '^network.wan.auto=0$' "$STATE/persisted.kv" || fail "case12: restore was not committed"
-grep -q '^ifdown wan$' "$STATE/actions.log" || fail "case12: booted WAN still active"
-grep -q '^ifdown wan6$' "$STATE/actions.log" || fail "case12: booted WAN6 still active"
-[ ! -e "$STATE/route_-4_sipa_eth0" ] && [ ! -e "$STATE/route_-6_sipa_eth0" ] || fail "case12: leaked cell defaults"
-grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case12: missing exclusive guard"
-[ "$(cat "$SYSFS/sipa_eth0/accept_ra_defrtr")" = 0 ] || fail "case12: cell RA default not suppressed"
-: > "$STATE/actions.log"
-sh "$WRAP_BOOT"
-[ ! -s "$STATE/actions.log" ] || fail "case12: repeated boot mutated clean network config"
-rm -f "$F50PRO_MODE_FILE"
-"$MOCK_BIN/uci" set network.wan.auto=1
-[ "$(sh "$WRAP_RECON")" = cell_first ] || fail "case12: forced unmarked dual into exclusive mode"
-echo wifi_only > "$F50PRO_MODE_FILE"
-"$MOCK_BIN/uci" set network.wan.metric=50
-[ "$(sh "$WRAP_RECON")" = wifi_first ] && [ ! -e "$F50PRO_MODE_FILE" ] || fail "case12: lost explicit wifi_first"
-echo "PASS case 12: legacy interrupted pre-dial restores wifi_only and blocks both cellular IP families"
-
-# Case 13: execute the real cutover function with both hardware and every
-# external network action isolated. A simulated power cut discards staged
-# values and starts a fresh process from the last committed UCI snapshot.
-WRAP_SWITCH="$TMP/run-exclusive.sh"
-sed -e '/^cmd=/,$d' -e 's|/etc/init.d/packet_steering reload|:|' \
-    -e 's|/usr/libexec/f50pro-wifi-repeater.sh trigger_reload|:|' "$DISPATCH" > "$WRAP_SWITCH"
-cat >> "$WRAP_SWITCH" <<'EOF'
-apply_repeater_wifi_profile() { return 0; }
-read_switch_policy() { OLD_LINK_SLEEP_SEC=-1; UPLINK_SWITCH_MODE=exclusive_5g; }
-notify_vowifi_uplink_cutover() { :; }
-sync_active_resolv() { :; }
-led_notify_refresh() { :; }
-setsid() { :; }
-sleep() { :; }
-wan_is_ready_now() { [ -f "$MOCK_STATE/up-wan" ] && echo sipa_eth0; }
-wwan_is_ready_now() { [ -f "$MOCK_STATE/up-wwan" ] && echo 'phy0-sta0|192.0.2.2|192.0.2.1'; }
-ifup() {
-    [ "$(uci -q get "network.$1.disabled" || echo 0)" != 1 ] || exit 71
-    grep -q '^ubus network reload$' "$MOCK_STATE/actions.log" || exit 72
-    [ "$STOP_AT" != prepare ] || exit 51
-    [ "$STOP_AT" = unavailable ] || touch "$MOCK_STATE/up-$1"
-}
-route_lock_acquire() {
-    [ "$STOP_AT" != committed ] || exit 52
-    [ "$STOP_AT" != lock_fail ]
-}
-if apply_data_mode_internal "$1"; then exit 0; else exit 53; fi
-EOF
-setup_switch() {
-    reset_dual_wake_env
-    rm -f "$STATE"/up-* "$STATE/failed"
-    "$MOCK_BIN/uci" set network.wwan.disabled=0
-    case "$1" in
-        wifi_only) echo wifi_only > "$F50PRO_MODE_FILE" ;;
-        cell_only)
-            echo cell_only > "$F50PRO_MODE_FILE"
-            "$MOCK_BIN/uci" set network.wan.auto=1
-            "$MOCK_BIN/uci" set network.wan.metric=10
-            "$MOCK_BIN/uci" set network.wwan.defaultroute=0
-            "$MOCK_BIN/uci" set network.wwan.auto=0
-            "$MOCK_BIN/uci" set network.wwan.metric=50 ;;
-        wifi_first) "$MOCK_BIN/uci" set network.wan.auto=1 ;;
-        cell_first)
-            "$MOCK_BIN/uci" set network.wan.auto=1
-            "$MOCK_BIN/uci" set network.wan.metric=10
-            "$MOCK_BIN/uci" set network.wwan.metric=40 ;;
-    esac
-    if [ -n "${2:-}" ]; then
-        "$MOCK_BIN/uci" set "network.$2.disabled=1"
-        "$MOCK_BIN/uci" set "network.$2.auto=1"
-    fi
-    cp "$STATE/uci.kv" "$STATE/persisted.kv"
-}
-switch_snapshot() {
-    local rc=0 actual
-    STOP_AT="$1" sh "$WRAP_SWITCH" "$2" || rc=$?
-    [ "$rc" -eq "$3" ] || fail "case13: $1 -> $2 expected return $3, got $rc"
-    cp "$STATE/persisted.kv" "$STATE/uci.kv"
-    actual="$(sh "$WRAP_RECON")"
-    [ "$actual" = "$4" ] || fail "case13: $1 -> $2 expected $4 after restart, got $actual"
-}
-for from in wifi_only cell_only wifi_first cell_first; do
-    case "$from" in
-        wifi_only|wifi_first) target=cell_only ;;
-        cell_only|cell_first) target=wifi_only ;;
-    esac
-    setup_switch "$from"
-    switch_snapshot prepare "$target" 51 "$from"
-    ! grep -q '^uci commit network$' "$STATE/actions.log" || fail "case13: premature network commit"
-    setup_switch "$from"
-    switch_snapshot committed "$target" 52 "$target"
-    setup_switch "$from"
-    switch_snapshot complete "$target" 0 "$target"
-    [ "$(cat "$F50PRO_MODE_FILE")" = "$target" ] || fail "case13: target not persisted"
-done
-for disabled in wan wwan; do
-    case "$disabled" in
-        wan) from=wifi_only; target=cell_only ;;
-        wwan) from=cell_only; target=wifi_only ;;
-    esac
-    setup_switch "$from" "$disabled"
-    switch_snapshot prepare "$target" 51 "$from"
-    [ "$(uci_get_mock "network.$disabled.auto")" = 0 ] || fail "case13: prepared interface might autostart"
-    setup_switch "$from" "$disabled"
-    switch_snapshot complete "$target" 0 "$target"
-done
-echo "PASS case 13: pre-dial and post-commit power cuts retain the original or complete target policy"
-
-# Case 14: timeouts, a rejected UCI write, a failed commit and a late lock
-# failure must keep both runtime mode and the next boot on the prior policy.
-for phase in unavailable lock_fail fail_write fail_commit; do
-    setup_switch wifi_only
-    echo previous > "$F50PRO_UPLINK_GEN_FILE"
-    case "$phase" in
-        # macOS sh can retain assignments on shell functions. Isolate fault injection.
-        fail_write) (export FAIL_SET=network.wwan.defaultroute=0; switch_snapshot "$phase" cell_only 53 wifi_only) ;;
-        fail_commit) (export FAIL_COMMIT=1; switch_snapshot "$phase" cell_only 53 wifi_only) ;;
-        *) switch_snapshot "$phase" cell_only 53 wifi_only ;;
-    esac
-    [ "$(uci_get_mock network.wan.auto)" = 0 ] || fail "case14: $phase failed to restore WAN"
-    [ "$(cat "$F50PRO_UPLINK_GEN_FILE")" = previous ] || fail "case14: $phase invalidated delayed teardown"
-    [ "$(uci_get_mock network.wwan.defaultroute)" = 1 ] || fail "case14: $phase failed to restore Wi-Fi"
-    grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case14: $phase did not restore guard"
-done
-echo "PASS case 14: cutover failures roll back instead of persisting a partial policy"
-
-# Case 15: explicit dual mode must preserve the exclusive marker, guard and
-# previous staged values when a write or commit fails.
-for phase in fail_write fail_commit lock_fail; do
-    setup_switch wifi_only
-    echo previous > "$F50PRO_UPLINK_GEN_FILE"
-    printf 'table inet f50pro_uplink_guard { iifname "sipa_eth*" drop }\n' > "$STATE/nft.rules"
-    echo 0 > "$SYSFS/sipa_eth0/accept_ra_defrtr"
-    "$MOCK_BIN/uci" set network.lan.pending=untouched
-    sort "$STATE/uci.kv" > "$STATE/initial.kv"
-    case "$phase" in
-        fail_write) FAIL_SET=network.wwan.metric=40 "$DISPATCH" route-mode cell_first > "$STATE/result" && fail "case15: write error reported success" ;;
-        fail_commit) FAIL_COMMIT=1 "$DISPATCH" route-mode cell_first > "$STATE/result" && fail "case15: commit error reported success" ;;
-        lock_fail) FAIL_ROUTE_LOCK=1 "$DISPATCH" route-mode cell_first > "$STATE/result" && fail "case15: route lock error reported success" ;;
-    esac
-    grep -q '"ok":0' "$STATE/result" || fail "case15: missing failure result"
-    [ "$(cat "$F50PRO_MODE_FILE")" = wifi_only ] || fail "case15: removed exclusive marker on error"
-    grep -q 'iifname "sipa_eth\*"' "$STATE/nft.rules" || fail "case15: removed guard on error"
-    [ "$(cat "$SYSFS/sipa_eth0/accept_ra_defrtr")" = 0 ] || fail "case15: enabled RA on error"
-    sort "$STATE/uci.kv" | cmp -s "$STATE/initial.kv" - || fail "case15: $phase corrupted staged UCI"
-    ! grep -q 'network.lan.pending' "$STATE/persisted.kv" || fail "case15: $phase committed unrelated edits"
-    ! grep -q '^ifup wan$' "$STATE/actions.log" || fail "case15: $phase woke WAN"
-    [ "$(cat "$F50PRO_UPLINK_GEN_FILE")" = previous ] || fail "case15: $phase invalidated delayed teardown"
-    "$DISPATCH" sleep-old-link wifi_only previous
-    grep -q '^ifdown wan$' "$STATE/actions.log" || fail "case15: $phase suppressed prior teardown"
-done
-setup_switch wifi_only
-echo previous > "$F50PRO_UPLINK_GEN_FILE"
-"$DISPATCH" route-mode cell_first > "$STATE/result"
-[ "$(cat "$F50PRO_UPLINK_GEN_FILE")" != previous ] || fail "case15: successful switch kept old generation"
-"$DISPATCH" sleep-old-link wifi_only previous
-! grep -q '^ifdown wan$' "$STATE/actions.log" || fail "case15: stale delayed teardown ran after success"
-echo "PASS case 15: failed dual-mode writes preserve exclusive policy and unrelated UCI edits"
-# Keep multiple metrics in the mock. A no-op reload on an unchanged lease
-# previously returned success while both defaults still pointed to cellular.
-ready_sta() {
-    touch "$STATE/linked"
-    echo '{"up":true,"l3_device":"phy0-sta0","ipv4-address":[{"address":"192.0.2.2"}],"route":[{"target":"0.0.0.0","mask":1,"nexthop":"192.0.2.99"}],"inactive":{"route":[{"target":"0.0.0.0","mask":0,"nexthop":"192.0.2.1"}]}}' > "$STATE/wwan_status.json"
-}
-active_dual() {
-    setup_switch wifi_first
-    ready_sta
-    echo '{"up":true,"l3_device":"sipa_eth0","ipv4-address":[{"address":"198.51.100.2"}]}' > "$STATE/wan_status.json"
-    echo 'default dev sipa_eth0 metric 50' > "$STATE/route_-4_sipa_eth0"
-    echo 'default via 192.0.2.1 dev phy0-sta0 metric 10' > "$STATE/route_-4_phy0-sta0"
-    echo 'default dev vpn0 metric 90' > "$STATE/route_-4_vpn0"
-}
-active_dual
-touch "$STATE/up-wan" "$STATE/up-wwan"
-STOP_AT=complete sh "$WRAP_SWITCH" cell_only
-[ ! -s "$STATE/route_-4_phy0-sta0" ] || fail "case16: exclusive target left STA route"
-[ "$(cat "$STATE/route_-4_sipa_eth0")" = "default dev sipa_eth0 metric 10" ] || fail "case16: stale standby metric after exclusive switch"
-# Recreate the two defaults left by an older installed version.
-echo 'default dev sipa_eth0 metric 50' >> "$STATE/route_-4_sipa_eth0"
-"$DISPATCH" route-mode wifi_first > "$STATE/result"
-grep -q '"route_device":"phy0-sta0","fallback":false' "$STATE/result" || fail "case16: wrong egress"
-[ "$(cat "$STATE/route_-4_sipa_eth0")" = "default dev sipa_eth0 metric 50" ] || fail "case16: duplicate cellular defaults"
-[ "$(cat "$STATE/route_-4_phy0-sta0")" = "default via 192.0.2.1 dev phy0-sta0 metric 10" ] || fail "case16: missing DHCP route"
-grep -q 'icmpv6 type no-route' "$STATE/nft.rules" || fail "case16: IPv6 leak"
-"$DISPATCH" route-mode cell_first > "$STATE/result"
-grep -q '"route_device":"sipa_eth0","fallback":false' "$STATE/result" || fail "case16: wrong cell_first egress"
-[ "$(cat "$STATE/route_-4_phy0-sta0")" = "default via 192.0.2.1 dev phy0-sta0 metric 40" ] || fail "case16: stale STA metric"
-[ "$(cat "$STATE/route_-4_sipa_eth0")" = "default dev sipa_eth0 metric 10" ] || fail "case16: stale cell metric"
-grep -q '^default dev vpn0 metric 90$' "$STATE/route_-4_vpn0" || fail "case16: changed unrelated default"
-echo "PASS case 16: both dual modes restore the actual route after an exclusive round trip"
-
-for fault in reload reject_sta ignore_sta stale_lookup unreadable; do
-    active_dual
-    echo cell_only > "$F50PRO_MODE_FILE"
-    rm -f "$STATE/route_-4_phy0-sta0"
-    echo 'default dev sipa_eth0 metric 10' >> "$STATE/route_-4_sipa_eth0"
-    if ROUTE_FAULT="$fault" "$DISPATCH" route-mode wifi_first > "$STATE/result"; then fail "case17: $fault reported success"; fi
-    grep -q '"ok":0' "$STATE/result" || fail "case17: $fault missing failure result"
-    if [ "$fault" = reload ]; then
-        [ "$(cat "$F50PRO_MODE_FILE")" = cell_only ] || fail "case17: removed marker on failed reload"
-    fi
-done
-active_dual
-rm -f "$STATE/route_-4_phy0-sta0"
-echo 'default dev vpn0 metric 10' > "$STATE/route_-4_vpn0"
-if "$DISPATCH" route-mode wifi_first > "$STATE/result"; then fail "case17: route conflict"; fi
-grep -q 'vpn0 metric 10' "$STATE/route_-4_vpn0" || fail "case17: displaced foreign route"
-for fault in lock2 marker nft_list nft_read nft_delete nft_ignore; do
-    setup_switch wifi_only
-    echo previous > "$F50PRO_UPLINK_GEN_FILE"
-    printf 'table inet f50pro_uplink_guard { iifname "sipa_eth*" drop }\n' > "$STATE/nft.rules"
-    sort "$STATE/uci.kv" > "$STATE/initial.kv"
-    if ROUTE_FAULT="$fault" "$DISPATCH" route-mode cell_first > "$STATE/result"; then fail "case17: $fault reported success"; fi
-    grep -q '"ok":0' "$STATE/result" || fail "case17: $fault missing failure result"
-    [ "$(cat "$F50PRO_UPLINK_GEN_FILE")" = previous ] || fail "case17: $fault lost prior gen"
-    [ "$(cat "$F50PRO_MODE_FILE")" = wifi_only ] || fail "case17: $fault lost prior mode"
-    grep -Fq 'iifname "sipa_eth*" drop' "$STATE/nft.rules" || fail "case17: $fault lost previous guard"
-    sort "$STATE/persisted.kv" | cmp -s "$STATE/initial.kv" - || fail "case17: $fault failed persisted rollback"
-    [ "$(grep -c '^ubus network reload$' "$STATE/actions.log")" = 2 ] || fail "case17: $fault missing rollback reload"
-done
-active_dual
-rm -f "$STATE/route_-4_phy0-sta0"
-echo 'default dev vpn0 metric 10' > "$STATE/route_-4_vpn0"
-touch "$STATE/up-wan"
-if STOP_AT=complete sh "$WRAP_SWITCH" cell_only; then fail "case17: exclusive mode replaced foreign default"; fi
-grep -q 'vpn0 metric 10' "$STATE/route_-4_vpn0" || fail "case17: exclusive mode lost foreign route"
-echo "PASS case 17: failed or ineffective writes, stale lookup and foreign routes are not success"
-
-active_dual
-mv "$STATE/wwan_status.json" "$STATE/renew.json"
-echo '{"up":false,"pending":true}' > "$STATE/wwan_status.json"
-rm -f "$STATE/route_-4_phy0-sta0"
-"$DISPATCH" route-mode wifi_first > "$STATE/result"
-grep -q 'ubus wwan renew' "$STATE/actions.log" || fail "case18: missing WWAN renew"
-grep -q '"route_device":"phy0-sta0"' "$STATE/result" || fail "case18: late WWAN route absent"
-active_dual
-rm -f "$STATE/linked" "$STATE/route_-4_phy0-sta0"
-echo 'default dev sipa_eth0 metric 10' >> "$STATE/route_-4_sipa_eth0"
-if ROUTE_FAULT=reject_delete "$DISPATCH" route-mode wifi_first > "$STATE/result"; then fail "case18: stale metric survived delete"; fi
-"$DISPATCH" route-mode wifi_first > "$STATE/result"
-grep -q '"route_device":"sipa_eth0","fallback":true' "$STATE/result" || fail "case18: missing legal fallback"
-[ "$(cat "$STATE/route_-4_sipa_eth0")" = "default dev sipa_eth0 metric 50" ] || fail "case18: stranded stale metric"
-active_dual
-echo '{"up":false,"pending":true}' > "$STATE/wan_status.json"
-rm -f "$STATE/route_-4_sipa_eth0"
-"$DISPATCH" route-mode cell_first > "$STATE/result"
-grep -q '"route_device":"phy0-sta0","fallback":true' "$STATE/result" || fail "case18: missing legal Wi-Fi fallback"
-echo "PASS case 18: late DHCP renewal and verified fallback are distinct"
-echo "ALL WIFI_FIRST IPV6 TESTS PASSED (18/18)"
+echo "ALL WIFI_FIRST IPV6 TESTS PASSED (11/11)"

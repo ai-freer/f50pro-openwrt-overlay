@@ -42,11 +42,8 @@ const UNREG_THRESHOLD_SEC = 60;
 const LEGACY_RAT_THRESHOLD_SEC = 20;
 const PDP_FAIL_THRESHOLD_SEC = 30;
 const COOLDOWN_SEC = 90;
-// The modem writes only {"phase":"failed"} on each failed attempt. Use
-// wall-clock file age for freshness and monotonic time for the stall timer.
-const EVIDENCE_MAX_AGE_SEC = 20;
-const SIM_MUTEX = ROOT + '/run/mu300/sim-control.lock';
-const KEY_MUTEX = ROOT + '/run/f50pro-key-action.lock';
+const KEY_MUTEX = getenv('F50PRO_CG_KEY_LOCK') || (ROOT + '/run/f50pro-key-action.lock');
+const SIM_MUTEX = getenv('F50PRO_CG_SIM_LOCK') || (ROOT + '/run/mu300/sim-control.lock');
 const PDP_STATE_FILE = getenv('F50PRO_CG_PDP_STATE_FILE') || (ROOT + '/run/f50pro-cell-guard-pdp.json');
 
 const cfg = uci.cursor();
@@ -54,7 +51,7 @@ let last_slot = null;
 let unreg_since = null;
 let lock_key = null;
 let cooldown_until = null;
-let pdp_stall_key = null;
+let pdp_stall_slot = null;
 let pdp_stall_since = null;
 let pdp_cooldown_until = null;
 
@@ -74,7 +71,7 @@ function nap(sec) {
 function load_pdp_state() {
 	let s = read_json(PDP_STATE_FILE);
 	if (type(s) != 'object') return;
-	if (type(s.key) == 'string') pdp_stall_key = s.key;
+	if (s.slot === '0' || s.slot === '1') pdp_stall_slot = s.slot;
 	if (type(s.since) == 'int') pdp_stall_since = s.since;
 	if (type(s.cooldown_until) == 'int') pdp_cooldown_until = s.cooldown_until;
 }
@@ -84,7 +81,7 @@ function save_pdp_state() {
 	let d = match(PDP_STATE_FILE, /^(.*)\/[^\/]+$/);
 	if (d && !fs.stat(d[1])) fs.mkdir(d[1], 448);
 	fs.writefile(PDP_STATE_FILE, sprintf('%J\n', {
-		key: pdp_stall_key,
+		slot: pdp_stall_slot,
 		since: pdp_stall_since,
 		cooldown_until: pdp_cooldown_until
 	}));
@@ -116,10 +113,8 @@ function active_data_slot() {
 	return actual == v ? v : null;
 }
 
-function radio_busy(slot, restoring) {
+function is_busy(slot) {
 	for (let p in BUSY_PATHS) {
-		// A data-only stop must still allow pairing SFUN=5/2 with SFUN=4.
-		if (restoring && p == ROOT + '/run/mu300-mobile-data-manual-down') continue;
 		if (fs.stat(p)) return 'busy:' + p;
 	}
 	let rf = fs.readfile(ROOT + '/etc/mu300/sim-radio');
@@ -130,12 +125,6 @@ function radio_busy(slot, restoring) {
 		if (substr(flags, idx, 1) == '0')
 			return 'radio_disabled';
 	}
-	return null;
-}
-
-function is_busy(slot) {
-	let radio = radio_busy(slot);
-	if (radio != null) return radio;
 	let sim = read_json(REG_DIR + '/sim' + slot + '.json');
 	if (!sim || sim.state != 'ready' || sim.slot !== int(slot) ||
 	    !fs.stat(REG_DIR + '/sim-power' + slot))
@@ -325,341 +314,131 @@ function run_at(cmd, timeout) {
 	let p = fs.popen(sprintf('%s -t %d %s 2>/dev/null', aq, timeout, q), 'r');
 	if (!p) return '';
 	let out = p.read('all') ?? '';
-	return p.close() === 0 ? out : '';
-}
-
-// Never let an unavailable ubus response stand in for a down bearer.
-// Our own ifdown turns autostart off, so require it only before taking over.
-// After an unconfirmed cycle, standby-guard owns any deferred ifup. Do not
-// run a second RF cycle against a stopped or manually disabled link.
-function down_confirmed(wan, before) {
-	return type(wan) == 'object' && wan.up === false && wan.pending === false &&
-		(!before || (wan.autostart === true && wan.available !== false));
-}
-
-function radio_identity(slot) {
-	// Reload UCI through active_data_slot. A changed physical card or
-	// mux route can retain the same logical slot number.
-	if (slot == null || active_data_slot() !== slot) return null;
-	return join(':', [slot, cfg.get('unisoc_modem', 'main', 'f50pro_card') ?? '',
-		cfg.get('unisoc_modem', 'main', 'f50pro_route' + slot) ?? '']);
-}
-
-function recovery_intent(slot) {
-	let owner = radio_identity(slot);
-	if (owner == null || radio_busy(slot) != null) return null;
-	let mode = trim(fs.readfile(MODE_FILE) ?? '');
-	if (index(['', 'cell_first', 'cell_only', 'wifi_first'], mode) < 0) return null;
-	cfg.unload('network');
-	let disabled = cfg.get('network', 'wan', 'disabled');
-	let auto = cfg.get('network', 'wan', 'auto');
-	if ((disabled == null && auto == null && !cfg.get('network', 'wan', 'proto')) ||
-	    (disabled != null && disabled !== '0') || (auto != null && auto !== '1')) return null;
-	return join(':', [owner, mode,
-		trim(fs.readfile(ROOT + '/run/f50pro-uplink-gen') ?? '')]);
-}
-
-function policy_state(slot) {
-	// Only roaming exit 5 (registration still unknown) can be retried.
-	// The quota addon is optional, but a broken installation is not.
-	if (fs.stat(QUOTA_TOOL) && (!fs.access(QUOTA_TOOL, 'x') || system([QUOTA_TOOL, 'check', slot]) !== 0))
-		return 'blocked';
-	if (!fs.access(ROAMING_TOOL, 'x')) return 'blocked';
-	let rc = system([ROAMING_TOOL, 'check', slot]);
-	return rc === 0 ? 'allowed' : rc === 5 ? 'waiting' : 'blocked';
-}
-
-function fresh(path, record) {
-	let mtime = fs.stat(path)?.mtime;
-	let now = time();
-	if (type(mtime) != 'int' || mtime > now || now - mtime > EVIDENCE_MAX_AGE_SEC) return false;
-	let at = record?.at;
-	return at == null || (type(at) == 'int' && at <= now && now - at <= EVIDENCE_MAX_AGE_SEC);
-}
-
-function stall_reason(slot) {
-	let eps_path = REG_DIR + '/slot' + slot + '.json';
-	let eps = read_json(eps_path);
-	let nr = read_json(REG_DIR + '/slot' + slot + '-nr.json');
-	let path = DIAL_DIR + '/unisoc-apn-dial-' + slot + '.json';
-	let dial = read_json(path);
-	if ((dial?.slot != null && dial.slot !== int(slot)) ||
-	    (eps?.slot != null && eps.slot !== int(slot)) ||
-	    (nr?.slot != null && nr.slot !== int(slot))) return null;
-	// A queued/connecting dial, a partially-written record, or an old
-	// rejection must never trigger RF work, even on a legacy network.
-	let failed = dial?.phase === 'failed' && fresh(path, dial);
-	if (!failed && fs.stat(path)) return null;
-	let legacy = registration(eps, null) === true && registration(null, nr) !== true &&
-		type(eps?.rat) == 'int' && eps.rat >= 0 && eps.rat <= 6;
-	if (legacy && fresh(eps_path, eps)) return 'legacy_rat_' + eps.rat;
-	return failed ? 'pdp_attach_failed' : null;
-}
-
-function reset_stall() {
-	pdp_stall_key = null;
-	pdp_stall_since = null;
-	save_pdp_state();
-}
-
-function has_address(addresses) {
-	if (type(addresses) != 'array') return false;
-	for (let addr in addresses) {
-		if (type(addr?.address) == 'string' && length(addr.address)) return true;
-	}
-	return false;
-}
-
-function finish_recovery(slot, reason, elapsed, outcome, ifup_rc) {
-	let dir = match(LAST_PDP_FILE, /^(.*)\/[^\/]+$/);
-	if (dir && !fs.stat(dir[1])) fs.mkdir(dir[1], 493);
-	let rec = {
-		at: time(), slot: int(slot), reason, elapsed_sec: elapsed,
-		result: outcome, ifup_rc: ifup_rc ?? null, ok: outcome === 'wan_up'
-	};
-	let body = sprintf('%J\n', rec);
-	if (fs.writefile(LAST_PDP_FILE, body) !== length(body))
-		log_sys('PDP/RAT result write failed');
-	log_sys(sprintf('PDP/RAT slot %s (%s): %s', slot, reason, outcome));
-	pdp_cooldown_until = mono_sec() + COOLDOWN_SEC;
-	reset_stall();
-	return true;
-}
-
-function reselect(slot, intent, reason, elapsed) {
-	// Recheck after external policy calls and immediately before ifdown.
-	if (policy_state(slot) != 'allowed' || !down_confirmed(read_wan_status(), true) ||
-	    stall_reason(slot) !== reason || is_busy(slot) != null || recovery_intent(slot) !== intent)
-		return false;
-	if (system([IFDOWN_BIN, 'wan']) !== 0)
-		return finish_recovery(slot, reason, elapsed, 'ifdown_failed');
-	nap(1);
-	let owner = radio_identity(slot);
-	// Always pair RF standby with restore for the same enabled SIM. Restoring
-	// RF does not request data. Never touch another slot or a disabled radio.
-	for (let level in [5, 2]) {
-		// CFUN timeout does not imply a stalled WAN. Apply the same gates
-		// before each destructive step, including the SFUN=2 fallback.
-		if (owner == null || recovery_intent(slot) !== intent || is_busy(slot) != null ||
-		    policy_state(slot) != 'allowed' || !down_confirmed(read_wan_status(), false) ||
-		    recovery_intent(slot) !== intent || is_busy(slot) != null)
-			return finish_recovery(slot, reason, elapsed, 'cancelled');
-		run_at(sprintf('AT+SPACTCARD=%s;+SFUN=%d', slot, level), 10);
-		nap(1);
-		if (radio_identity(slot) !== owner || radio_busy(slot, true) != null)
-			return finish_recovery(slot, reason, elapsed, 'cancelled');
-		run_at(sprintf('AT+SPACTCARD=%s;+SFUN=4', slot), 30);
-		nap(3);
-		if (recovery_intent(slot) !== intent)
-			return finish_recovery(slot, reason, elapsed, 'cancelled');
-		let cfun = run_at(sprintf('AT+SPACTCARD=%s;+CFUN?', slot), 4);
-		if (match(cfun, /(^|[\r\n])\+CFUN:[ \t]*1[ \t]*([\r\n]|$)/) &&
-		    !match(cfun, /ERROR/)) break;
-		if (level == 2) return finish_recovery(slot, reason, elapsed, 'rf_unconfirmed');
-	}
-	// Re-registration can lag SFUN. Give it a bounded interval, but never
-	// override an intervening policy or slot change, nor re-dial a busy WAN.
-	for (let attempt = 0; attempt < 4; attempt++) {
-		if (recovery_intent(slot) !== intent)
-			return finish_recovery(slot, reason, elapsed, 'cancelled');
-		let policy = is_busy(slot) == null ? policy_state(slot) : 'waiting';
-		if (policy == 'blocked') break;
-		if (policy == 'allowed') {
-			let wan = read_wan_status();
-			if (!down_confirmed(wan, false) || recovery_intent(slot) !== intent || is_busy(slot) != null)
-				return finish_recovery(slot, reason, elapsed, 'cancelled');
-			let rc = system([IFUP_BIN, 'wan']);
-			if (rc !== 0) return finish_recovery(slot, reason, elapsed, 'ifup_failed', rc);
-			// netifd accepts an asynchronous request. Acknowledgement alone
-			// says nothing about a usable bearer or Internet connectivity.
-			nap(2);
-			wan = read_wan_status();
-			if (recovery_intent(slot) !== intent || is_busy(slot) != null)
-				return finish_recovery(slot, reason, elapsed, 'superseded', rc);
-			let up = wan?.up === true && wan?.pending === false &&
-				type(wan?.l3_device) == 'string' && length(wan.l3_device) &&
-				(has_address(wan['ipv4-address']) || has_address(wan['ipv6-address']));
-			return finish_recovery(slot, reason, elapsed, up ? 'wan_up' : 'unconfirmed', rc);
-		}
-		if (attempt < 3) nap(2);
-	}
-	return finish_recovery(slot, reason, elapsed, 'policy_blocked');
+	p.close();
+	return out;
 }
 
 function check_pdp_or_legacy_rat_stall(slot, now) {
-	let intent = recovery_intent(slot);
-	if (intent == null || is_busy(slot) != null ||
-	    (pdp_cooldown_until != null && now < pdp_cooldown_until)) {
-		reset_stall();
-		return false;
+	if (slot == null || is_busy(slot) != null) {
+		pdp_stall_since = null;
+		pdp_stall_slot = null;
+		save_pdp_state();
+		return;
 	}
-	let reason = stall_reason(slot);
-	if (!reason || !down_confirmed(read_wan_status(), true)) {
-		reset_stall();
-		return false;
+	if (pdp_cooldown_until != null && now < pdp_cooldown_until) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
 	}
-	let key = intent + ':' + reason;
-	if (pdp_stall_key !== key || pdp_stall_since == null || now < pdp_stall_since) {
-		pdp_stall_key = key;
+	let saved_mode = trim(fs.readfile(MODE_FILE) || '');
+	if (saved_mode == 'wifi_only') {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	cfg.unload('network');
+	if (cfg.get('network', 'wan', 'disabled') == '1' || cfg.get('network', 'wan', 'auto') == '0') {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	let eps = read_json(REG_DIR + '/slot' + slot + '.json');
+	let nr = read_json(REG_DIR + '/slot' + slot + '-nr.json');
+	let dial = read_json(DIAL_DIR + '/unisoc-apn-dial-' + slot + '.json');
+	let nr_ok = type(nr?.stat) == 'int' && index([1,5,6,7,9,10], nr.stat) >= 0;
+	let eps_ok = type(eps?.stat) == 'int' && index([1,5,6,7,9,10], eps.stat) >= 0;
+	let legacy_rat = !nr_ok && eps_ok && type(eps?.rat) == 'int' && eps.rat >= 0 && eps.rat <= 6;
+	let dial_failed = (type(dial) == 'object' && dial.phase == 'failed');
+	if (!legacy_rat && !dial_failed) {
+		pdp_stall_since = null;
+		pdp_stall_slot = null;
+		save_pdp_state();
+		return;
+	}
+	let wan = read_wan_status();
+	if (wan && wan.up === true) {
+		pdp_stall_since = null;
+		pdp_stall_slot = null;
+		save_pdp_state();
+		return;
+	}
+	if (pdp_stall_slot !== slot || pdp_stall_since == null) {
+		pdp_stall_slot = slot;
 		pdp_stall_since = now;
 		save_pdp_state();
-		return false;
+		return;
 	}
 	let elapsed = now - pdp_stall_since;
-	if (elapsed < (reason === 'pdp_attach_failed' ? PDP_FAIL_THRESHOLD_SEC : LEGACY_RAT_THRESHOLD_SEC))
-		return false;
-	// Match key-dispatch -> SIM lock order. Never queue behind a user
-	// action with an outdated WAN sample. 'e' closes locks on exec.
-	let key_lock = null;
-	let sim_lock = null;
-	let acted = false;
-	try {
-		key_lock = fs.open(KEY_MUTEX, 'ae', 384);
-		if (key_lock && key_lock.lock('xn')) {
-			sim_lock = fs.open(SIM_MUTEX, 'ae', 384);
-			if (sim_lock && sim_lock.lock('xn'))
-				acted = reselect(slot, intent, reason, elapsed);
-		}
-	} catch (e) {
-		reset_stall();
-		acted = true;
-		log_sys('PDP/RAT check failed: ' + e);
+	let limit = legacy_rat ? LEGACY_RAT_THRESHOLD_SEC : PDP_FAIL_THRESHOLD_SEC;
+	if (elapsed < limit) {
+		save_pdp_state();
+		return;
 	}
-	if (sim_lock) sim_lock.close();
-	if (key_lock) key_lock.close();
-	if (!acted) reset_stall();
-	return acted;
-}
-
-// A bearer can remain up while the kernel cannot drain the transmit queue.
-// Reuse the existing tick. No idle pings, DNS, AT polling or HTTP traffic.
-const SAMPLE_BIN = ROOT + '/opt/mu300/bin/f50pro-cell-sample';
-const PATH_FILE = ROOT + '/run/f50pro-cell-path.json';
-const RENEW_FILE = ROOT + '/run/f50pro-cell-renew';
-const RENEW_GAP = 300;
-
-function counter_ok(n) {
-	return type(n) == 'int' && n >= 0;
-}
-
-function path_sample(wan) {
-	let dev = wan?.l3_device;
-	if (wan?.up !== true || wan?.pending !== false || wan?.autostart !== true ||
-	    wan?.available !== true || !has_address(wan['ipv4-address']) ||
-	    type(dev) != 'string' || !match(dev, /^sipa_eth[0-9]{1,7}$/)) return null;
-	let p = fs.popen('timeout 3 ' + SAMPLE_BIN + ' ' + dev + ' 2>/dev/null', 'r');
-	if (!p) return null;
-	let body = p.read('all');
-	if (p.close() !== 0) return null;
-	let s;
-	try { s = json(body); } catch (e) { return null; }
-	if (s?.ok !== true || s.primary !== true || s.dev !== dev ||
-	    !counter_ok(s.ifindex) || s.ifindex < 1 || !counter_ok(s.tx) || !counter_ok(s.rx) ||
-	    !counter_ok(s.qlen) || !counter_ok(s.drops)) return null;
-	return s;
-}
-
-function path_write(path, data) {
-	let tmp = path + '.' + fs.readlink('/proc/self') + '.tmp';
-	if (fs.writefile(tmp, data) === length(data) && fs.chmod(tmp, 384) && fs.rename(tmp, path))
-		return true;
-	fs.unlink(tmp);
-	return false;
-}
-
-// Don't turn congestion, normal resource wakeups or an HTTP failure into
-// radio resets. A renew refreshes netifd state, not the modem or queue.
-function can_renew(now) {
-	let last = read_json(RENEW_FILE);
-	return last == null ? !fs.stat(RENEW_FILE) : counter_ok(last) && now - last >= RENEW_GAP;
-}
-
-function renew_stalled_path(slot, s) {
-	if (policy_state(slot) != 'allowed') return 'stalled';
-	let current = path_sample(read_wan_status());
-	if (!current || current.dev !== s.dev || current.ifindex !== s.ifindex ||
-	    current.tx !== s.tx || current.rx < s.rx || current.drops < s.drops ||
-	    current.qlen == 0 || recovery_intent(slot) !== s.intent || is_busy(slot) != null)
-		return 'unknown';
-	let now = mono_sec();
-	if (!can_renew(now)) return 'stalled';
-	if (!path_write(RENEW_FILE, sprintf('%d\n', now))) return 'stalled';
-	let rc = system(['ubus', '-t', '3', 'call', 'network.interface.wan', 'renew']);
-	log_sys(sprintf('cell TX stalled for %ds, backlog %d, WAN renew rc=%d (unverified)',
-		now - s.since, current.qlen, rc));
-	return rc === 0 ? 'recovering' : 'stalled';
-}
-
-function try_path_renew(slot, s) {
-	let keys_lock = null;
-	let sim_lock = null;
-	let state = 'stalled';
-	try {
-		keys_lock = fs.open(KEY_MUTEX, 'ae', 384);
-		if (keys_lock && keys_lock.lock('xn')) {
-			sim_lock = fs.open(SIM_MUTEX, 'ae', 384);
-			if (sim_lock && sim_lock.lock('xn'))
-				state = renew_stalled_path(slot, s);
-		}
-	} catch (e) {
-		log_sys('unable to recheck stalled cell path');
+	if (fs.access(QUOTA_TOOL, 'x') && system([QUOTA_TOOL, 'check', slot]) == 9) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
 	}
-	if (sim_lock) sim_lock.close();
-	if (keys_lock) keys_lock.close();
-	return state;
-}
-
-function record_path(slot, now) {
-	let intent = recovery_intent(slot);
-	if (intent == null || is_busy(slot) != null) return false;
-	let card = cfg.get('unisoc_modem', 'main', 'f50pro_route' + slot);
-	if (!match(card ?? '', /^[1-4]$/) || cfg.get('unisoc_modem', 'main', 'f50pro_card') !== card)
-		return false;
-	let s = path_sample(read_wan_status());
-	if (!s || recovery_intent(slot) !== intent || is_busy(slot) != null) return false;
-	s.intent = intent;
-	s.slot = int(slot);
-	s.card = int(card);
-	s.gen = trim(fs.readfile(ROOT + '/run/f50pro-uplink-gen') ?? '');
-	s.at = now;
-	s.state = 'unknown';
-	let old = read_json(PATH_FILE);
-	// Two consecutive ten-second intervals, never absolute error counters.
-	// A sample after a suspend, a new interface, a mode change or a counter
-	// rollback starts a new baseline. A healthy idle link has no backlog.
-	if (old?.intent === intent && old.dev === s.dev && old.ifindex === s.ifindex &&
-	    counter_ok(old.at) && now - old.at >= 8 && now - old.at <= 16 &&
-	    counter_ok(old.tx) && counter_ok(old.rx) && counter_ok(old.drops) &&
-	    counter_ok(old.qlen) && s.tx >= old.tx && s.rx >= old.rx && s.drops >= old.drops) {
-		let lost = s.drops - old.drops;
-		let sent = s.tx - old.tx;
-		let backed_up = s.qlen > 0 && old.qlen > 0 && sent == 0;
-		let stopped = backed_up && (lost > 0 || (s.flow === true && old.flow === true));
-		let overloaded = lost >= 32 && lost > sent;
-		// A flushed queue without actual TX progress is not a recovery.
-		if (sent == 0 && (old.state == 'recovering' || old.state == 'stalled'))
-			s.state = 'stalled';
-		else if (backed_up) s.state = 'suspect';
-		if (stopped || overloaded) {
-			// Loss and full stalls can alternate. Keep the warning continuous,
-			// but require an uninterrupted stop before requesting a refresh.
-			s.reason = stopped ? 'stopped' : 'loss';
-			s.since = (counter_ok(old.since) && old.since <= old.at) ? old.since : old.at;
-			if (stopped)
-				s.stopped_at = (counter_ok(old.stopped_at) && old.stopped_at <= old.at)
-					? old.stopped_at : old.at;
-			if (s.state != 'stalled') s.state = 'suspect';
-			if (now - s.since >= 20) {
-				s.state = 'stalled';
-				if (old.state != 'stalled' && old.state != 'recovering')
-					log_sys(sprintf('cell TX impaired: %s, lost=%d, sent=%d', s.reason, lost, sent));
-				if (stopped && now - s.stopped_at >= 20 && can_renew(now) && (pdp_cooldown_until == null || now >= pdp_cooldown_until))
-					s.state = try_path_renew(slot, s);
-				if (s.state == 'unknown') return false;
+	if (fs.access(ROAMING_TOOL, 'x') && system([ROAMING_TOOL, 'check', slot]) != 0) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	if (is_busy(slot) != null) {
+		pdp_stall_since = null;
+		save_pdp_state();
+		return;
+	}
+	let key_lock = fs.open(KEY_MUTEX, 'ae', 384);
+	if (!key_lock || !key_lock.lock('xn')) {
+		if (key_lock) key_lock.close();
+		return;
+	}
+	let sim_lock = fs.open(SIM_MUTEX, 'ae', 384);
+	if (!sim_lock || !sim_lock.lock('xn')) {
+		if (sim_lock) sim_lock.close();
+		key_lock.close();
+		return;
+	}
+	try {
+		if (is_busy(slot) != null) {
+			pdp_stall_since = null;
+			save_pdp_state();
+		} else {
+			let reason = legacy_rat ? ('legacy_rat_' + eps.rat) : 'pdp_attach_failed';
+			log_sys(sprintf('Slot %s stuck (%s, rat=%s) for %ds with wan down; halting retry loop and restarting RF stack (SFUN 5->4)',
+				slot, legacy_rat ? 'legacy_2g_3g' : 'pdp_failed', '' + (eps?.rat ?? '?'), elapsed));
+			system([IFDOWN_BIN, 'wan']);
+			nap(1);
+			run_at(sprintf('AT+SPACTCARD=%s;+SFUN=5', slot), 10);
+			nap(1);
+			run_at(sprintf('AT+SPACTCARD=%s;+SFUN=4', slot), 30);
+			nap(3);
+			let cfun = run_at(sprintf('AT+SPACTCARD=%s;+CFUN?', slot), 4);
+			if (index(cfun, '+CFUN: 1') < 0) {
+				run_at(sprintf('AT+SPACTCARD=%s;+SFUN=2', slot), 8);
+				nap(1);
+				run_at(sprintf('AT+SPACTCARD=%s;+SFUN=4', slot), 30);
 			}
+			system([IFUP_BIN, 'wan']);
+			let rec_dir = match(LAST_PDP_FILE, /^(.*)\/[^\/]+$/);
+			if (rec_dir && !fs.stat(rec_dir[1])) fs.mkdir(rec_dir[1], 493);
+			fs.writefile(LAST_PDP_FILE, sprintf('%J\n', {
+				at: time(),
+				slot: int(slot),
+				reason: reason,
+				elapsed_sec: elapsed
+			}));
+			pdp_stall_since = null;
+			pdp_cooldown_until = mono_sec() + COOLDOWN_SEC;
+			save_pdp_state();
+			log_sys(sprintf('PDP/RAT recovery finished for slot %s (%s)', slot, reason));
 		}
+	} catch (e) {
+		log_sys('PDP/RAT recovery error: ' + e);
 	}
-	return path_write(PATH_FILE, sprintf('%J\n', s));
+	sim_lock.close();
+	key_lock.close();
 }
 
 let run_once = false;
@@ -675,23 +454,12 @@ for (let a in ARGV) {
 function tick() {
 	let now = mono_sec();
 	let slot = active_data_slot();
-	// A missing helper must not disable PDP recovery on an older rootfs.
-	try {
-		if (slot == null || !fs.access(SAMPLE_BIN, 'x') || !record_path(slot, now))
-			fs.unlink(PATH_FILE);
-	} catch (e) {
-		fs.unlink(PATH_FILE);
-		log_sys('cell TX sample unavailable');
-	}
-	if (slot == null) { unreg_since = null; reset_stall(); return; }
+	if (slot == null) { unreg_since = null; pdp_stall_since = null; save_pdp_state(); return; }
 	if (last_slot != slot) {
 		last_slot = slot;
 		unreg_since = null;
 	}
-	if (check_pdp_or_legacy_rat_stall(slot, now)) {
-		unreg_since = null;
-		return;
-	}
+	check_pdp_or_legacy_rat_stall(slot, now);
 	if (cooldown_until != null && now < cooldown_until) {
 		unreg_since = null;
 		return;

@@ -43,7 +43,7 @@ class SiteTests(unittest.TestCase):
 
     def test_empty_seed(self):
         seed = (ROOT / "apply-companion.sh").read_text()
-        self.assertIn('if [ ! -e /etc/f50app/devices.json ]; then', seed)
+        self.assertIn('if [ ! -f /etc/f50app/devices.json ]; then', seed)
         self.assertIn("printf '{}\\n' > /etc/f50app/devices.json", seed)
 
     def test_fixture_policy(self):

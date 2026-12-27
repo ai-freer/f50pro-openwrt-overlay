@@ -110,7 +110,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "6d6be642e82027fea979c699e457c28eb504e5331fd2642228845bdb544f150e"
+      "sha256": "692ae7d1f036256debd1dd05506c37a19f2be9af7543d6594f26e9ac340d41cb"
     },
     "THIRD_PARTY_NOTICES.md": {
       "scope": "local explanations and verbatim upstream notice",
@@ -134,17 +134,15 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "0711700301324f8448093d90b7d646811e449c59ab0fe2911f149e233b359922",
-      "fragment": "LuCI page and theme template matches and replacement fragments",
-      "changes": "原子安装、错误回传、已有设备档案权限收敛。"
+      "sha256": "288fe0a542482214d860c22786f637c8f232d6f0d4b75a78031ced32eded8a36",
+      "fragment": "LuCI page and theme template matches and replacement fragments"
     },
     "firmware/etc/f50pro-local/apply.sh": {
       "scope": "project additions",
       "sources": [
         "mitnc"
       ],
-      "sha256": "51c73a9f989ce4546d2bd18778cbc36976e8b3ba9214a619f93ede8e56023e60",
-      "changes": "仅为成功的开机同步记录指纹，校验覆盖文件和长按入口权限，传播安装错误。 安装蜂窝队列只读采样工具。"
+      "sha256": "3b04e88773696c3bac1fd66535a9fc69053f02f0c86ac49626981fcc9ef614e5"
     },
     "firmware/etc/f50pro-local/files/etc/hotplug.d/iface/97-f50pro-data-mode": {
       "scope": "modified image source",
@@ -194,15 +192,8 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "4072ac04151e18d9680116beed6ef1d057277778c2f79a18adaa62dcbff2a569",
-      "changes": "弱网 2G/3G 回落与反复 PDP 拒绝自动重选（SFUN 5->4，含 wifi_only/事务锁/配额/漫游护栏与冷却），以及 --once 单次检测入口。 恢复前后核实拨号状态、失败新鲜度、用户策略和互斥锁，记录实际拉起结果。 检测 WAN 已就绪时的持续发送停滞和丢包，有限刷新并复核进展。"
-    },
-    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-cell-sample": {
-      "scope": "project additions",
-      "sources": [
-        "mitnc"
-      ],
-      "sha256": "601e28954876a8cc2f6106115ff0ee161ab9c636f068dc2128440e00571536a7"
+      "sha256": "c330cc65cbcfc2622ba6941737d8264f37440d1e7f1cefc55686f98758ca7a62",
+      "changes": "弱网 2G/3G 回落与反复 PDP 拒绝自动重选（SFUN 5->4，含 wifi_only/事务锁/配额/漫游护栏、冷却与非阻塞 KEY_MUTEX/SIM_MUTEX 双锁），以及 --once 单次检测入口。"
     },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-homecheck": {
       "scope": "project additions",
@@ -216,8 +207,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "bb326539dcd31a7952d3714895f2655b8567986dafec24009d66b02afed3b9af",
-      "changes": "手动体检双站正文与状态核验。 发包前核实出口，双站 HTTPS 绑定当前设备，出口或活动卡变化时作废。"
+      "sha256": "887786765af0d476e579d71372d80d44c85c1e765c5c44a474fba41c34034ef4"
     },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-oc-bypass-sync": {
       "scope": "project additions",
@@ -238,8 +228,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "0ab65732dccebf8bf96ff32a059e659803818f89faf72e2a93dcf69932aa9c1e",
-      "changes": "独立同步与核验可选服务规则，核实日志进程和 HTTPS 跳转。"
+      "sha256": "427a470ecf63874a12710ef3568ad56b0d45e404f28518b547311e1c6ea3a817"
     },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/mu300-data-sim": {
       "scope": "modified image source",
@@ -304,12 +293,12 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "10cde3cee847081be5d706a4f3cd88bca597bcf2602e58ba629da18803007577",
+      "sha256": "62f174ce1722444931e87346c58534e2d7e5ae54e5b74373c98c6e35de9f197c",
       "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
       "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
       "component": "keys-led",
       "component_version": "1.2.21-hardened",
-      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒、Tailscale 数据面自愈与冷启动模式文件/事务日志对账。 切换前保持原有路由策略，提交失败回滚，兼容中途掉电的旧配置。 中继切回时核对实际默认路由、优先级、规则和降级出口，处理重载失败。",
+      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒、Tailscale 数据面自愈与冷启动模式文件/事务日志对账。",
       "ordered_equal_lines": 3839,
       "addon_path": "/addons/packs/keys-led/files/usr/libexec/f50pro-key-dispatch.sh"
     },
@@ -318,8 +307,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "55e212513fdc455e6a13d37beebf78f33956566d99613529f1a4bb346dae28f3",
-      "changes": "仅返回与当前接口和卡片一致的近期蜂窝队列状态。"
+      "sha256": "0b317df0d2839cb91a556265ed216f9e518ee800b5a84e7f2cd29ce1d18840a7"
     },
     "firmware/etc/f50pro-local/files/usr/libexec/rpcd/mu300dash": {
       "scope": "modified image source",
@@ -557,37 +545,29 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "2c901bdc51098a2d28364ee0bf9deef6cf41fa53d20ec653bf34f13306f6cdeb",
-      "fragment": "theme-f50v3 2.2.45 header.ut, three theme selector SVGs",
-      "changes": "双站 HTTPS 检查分开提示部分可用和正文异常。 区分蜂窝拨号、队列异常、首选出口与实际回落，拒绝过时的回退和体检结果。"
+      "sha256": "27c16efb6372f38e54992bbf49d478b36fbce8f49ae169fac2fee0ff3e024579",
+      "fragment": "theme-f50v3 2.2.45 header.ut, three theme selector SVGs"
     },
     "firmware/tests/run-all.sh": {
       "scope": "offline tests or synthetic data",
       "sources": [
         "mitnc"
       ],
-      "sha256": "7ea15bb930925471f1869049a6b05cdcd82175ed28f1baef64664c68daaa0094"
+      "sha256": "7a032729a2882f9d55e0c8084be83b1739db20299ee1a309cb0ceb2c6e2a3c58"
     },
     "firmware/tests/test-backend.js": {
       "scope": "offline tests or synthetic data",
       "sources": [
         "mitnc"
       ],
-      "sha256": "20356a0ac166ab324a43933c1f4763d737e43c339685db9d75a8961e8ea64a67"
+      "sha256": "01eb46ca0ca3ace66e898a918666ab14a8521cdb0162ffbdbce4aa5dfaa2893f"
     },
     "firmware/tests/test-cell-guard.sh": {
       "scope": "offline tests or synthetic data",
       "sources": [
         "mitnc"
       ],
-      "sha256": "c7d927c9209391ac838bc34d3b1206a92315bacae92fdede9d820c9c80267763"
-    },
-    "firmware/tests/test-cell-sample.py": {
-      "scope": "project additions",
-      "sources": [
-        "mitnc"
-      ],
-      "sha256": "c4b2a42c4a0c915b1765514855db36e48bcad697e76c100f8146313edb2257a0"
+      "sha256": "a7922bad8d0ea40188d1be18af9a625ee42008ef97e0eded8cbd5fedf8e54c38"
     },
     "firmware/tests/test-dns.sh": {
       "scope": "offline tests or synthetic data",
@@ -595,13 +575,6 @@
         "mitnc"
       ],
       "sha256": "c3a7889b15443791429df0405cbc718c92d10f755f92dadc88fe6efd1f451d14"
-    },
-    "firmware/tests/test-install.py": {
-      "scope": "project additions",
-      "sources": [
-        "mitnc"
-      ],
-      "sha256": "3a22414f49941834e75a7ce03bacf0c314dbdca6865ab048d4576b8b9bef648a"
     },
     "firmware/tests/test-notices.py": {
       "scope": "offline tests or synthetic data",
@@ -622,28 +595,28 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "09d09446511381d0bcb834d76881f06fa02e9fd7b438f2e9bbfdf3dc88a85513"
+      "sha256": "02c579d8f22ae58d10eecbb009ff98664a0c1783ffdc5b56e3c3ec2d421dcc0d"
     },
     "firmware/tests/test-simple-ui.js": {
       "scope": "offline tests or synthetic data",
       "sources": [
         "mitnc"
       ],
-      "sha256": "d38ab2317025564457a869036515a0e5220b40907175d00fdf3997896fa8a445"
+      "sha256": "1349990672e0e48719d2b82f40e286e0c7d792583ef7c5699ed0f2f2b54ae597"
     },
     "firmware/tests/test-site-defaults.py": {
       "scope": "offline tests or synthetic data",
       "sources": [
         "mitnc"
       ],
-      "sha256": "0f4f089288e6abdb35daa9ce7c00056520842010533353c165be5c6fd1c83fbb"
+      "sha256": "4fdc2ad73a7c53ae22a73a48ca7d8e48471ea64238635c8c1ce09e517492e6a5"
     },
     "firmware/tests/test-wififirst-ipv6.sh": {
       "scope": "offline tests or synthetic data",
       "sources": [
         "mitnc"
       ],
-      "sha256": "f8d5b9765d7774a423ab2f92a4aff9850572452cf2125c2d9a2fc42cf8ba86d0"
+      "sha256": "841648bb4d80972311dc888ed17d9c0f138e3f6ba66dff3b74c09cecdb9431b7"
     },
     "firmware/tests/ucode-sim.js": {
       "scope": "offline tests or synthetic data",

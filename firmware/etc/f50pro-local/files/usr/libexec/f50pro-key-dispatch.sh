@@ -2220,7 +2220,7 @@ reconcile_dual_uplink_ipv6() {
         if command -v nft >/dev/null 2>&1; then
             nft_out="$(nft list table inet f50pro_uplink_guard 2>/dev/null || true)"
             case "$nft_out" in
-                *'icmpv6 type no-route'*|*'icmpv6 no-route'*) ;;
+                *'icmpv6 type no-route'*) ;;
                 *)
                     apply_uplink_guard wifi_first_v6_standby || true
                     log_msg "dual-ipv6[wifi_first]: Wi-Fi default route live; suppressed standby cellular IPv6"
@@ -2464,35 +2464,19 @@ restore_uci_val() {
     fi
 }
 
-_snapshot_network_uplinks() {
-    s_wan_dis="$(snap_uci_val network.wan.disabled)"
-    s_wan_auto="$(snap_uci_val network.wan.auto)"
-    s_wan_def="$(snap_uci_val network.wan.defaultroute)"
-    s_wan_met="$(snap_uci_val network.wan.metric)"
-    s_wwan_dis="$(snap_uci_val "network.${1}.disabled")"
-    s_wwan_auto="$(snap_uci_val "network.${1}.auto")"
-    s_wwan_def="$(snap_uci_val "network.${1}.defaultroute")"
-    s_wwan_peer="$(snap_uci_val "network.${1}.peerdns")"
-    s_wwan_met="$(snap_uci_val "network.${1}.metric")"
-}
-
-_restore_network_uplinks() {
-    restore_uci_val network.wan.disabled "$s_wan_dis"
-    restore_uci_val network.wan.auto "$s_wan_auto"
-    restore_uci_val network.wan.defaultroute "$s_wan_def"
-    restore_uci_val network.wan.metric "$s_wan_met"
-    restore_uci_val "network.${1}.disabled" "$s_wwan_dis"
-    restore_uci_val "network.${1}.auto" "$s_wwan_auto"
-    restore_uci_val "network.${1}.defaultroute" "$s_wwan_def"
-    restore_uci_val "network.${1}.peerdns" "$s_wwan_peer"
-    restore_uci_val "network.${1}.metric" "$s_wwan_met"
-}
-
 _restore_uplink_snapshot() {
     restore_uci_val network.@globals[0].packet_steering "$s_glob_ps"
     restore_uci_val network.@globals[0].packet_steering_flows "$s_glob_psf"
     restore_uci_val network.@globals[0].steering_flows "$s_glob_sf"
-    _restore_network_uplinks wwan
+    restore_uci_val network.wan.disabled "$s_wan_dis"
+    restore_uci_val network.wan.auto "$s_wan_auto"
+    restore_uci_val network.wan.defaultroute "$s_wan_def"
+    restore_uci_val network.wan.metric "$s_wan_met"
+    restore_uci_val network.wwan.disabled "$s_wwan_dis"
+    restore_uci_val network.wwan.auto "$s_wwan_auto"
+    restore_uci_val network.wwan.defaultroute "$s_wwan_def"
+    restore_uci_val network.wwan.peerdns "$s_wwan_peer"
+    restore_uci_val network.wwan.metric "$s_wwan_met"
     uci commit network >/dev/null 2>&1 || true
     ubus call network reload >/dev/null 2>&1 9>&- || true
     if [ "$wireless_mutated" = "1" ]; then
@@ -2560,20 +2544,6 @@ _rollback_failed_cutover() {
     fi
 }
 
-# Keep the committed routing policy intact while waiting for the new uplink.
-# OpenWrt ifup reloads netifd and explicitly starts an interface even with
-# auto=0. A disabled interface first needs to exist in netifd, so enable it
-# with autostart off. A cold boot here still honours the previous policy.
-prepare_uplink_interface() {
-    local iface="$1" disabled="$2"
-    if [ "$disabled" = "1" ]; then
-        uci set "network.$iface.auto=0" &&
-            uci set "network.$iface.disabled=0" &&
-            uci commit network || return 1
-    fi
-    ubus call network reload >/dev/null 2>&1 9>&-
-}
-
 apply_data_mode_internal() {
     local mode="$1" cur_ps gen="" wan_dev="" wwan_info="" wwan_dev="" wwan_ip="" wwan_gw="" i=0 prev_mode=""
     local s_wan_dis s_wan_auto s_wan_def s_wan_met
@@ -2585,7 +2555,15 @@ apply_data_mode_internal() {
     s_glob_ps="$(snap_uci_val network.@globals[0].packet_steering)"
     s_glob_psf="$(snap_uci_val network.@globals[0].packet_steering_flows)"
     s_glob_sf="$(snap_uci_val network.@globals[0].steering_flows)"
-    _snapshot_network_uplinks wwan
+    s_wan_dis="$(snap_uci_val network.wan.disabled)"
+    s_wan_auto="$(snap_uci_val network.wan.auto)"
+    s_wan_def="$(snap_uci_val network.wan.defaultroute)"
+    s_wan_met="$(snap_uci_val network.wan.metric)"
+    s_wwan_dis="$(snap_uci_val network.wwan.disabled)"
+    s_wwan_auto="$(snap_uci_val network.wwan.auto)"
+    s_wwan_def="$(snap_uci_val network.wwan.defaultroute)"
+    s_wwan_peer="$(snap_uci_val network.wwan.peerdns)"
+    s_wwan_met="$(snap_uci_val network.wwan.metric)"
     s_rad_dis="$(snap_uci_val wireless.radio0.disabled)"
     s_rad_band="$(snap_uci_val wireless.radio0.band)"
     s_rad_ch="$(snap_uci_val wireless.radio0.channel)"
@@ -2620,10 +2598,16 @@ apply_data_mode_internal() {
             if [ "$prev_mode" = "cell_only" ]; then
                 apply_uplink_guard cell_pre_wifi || true
             fi
-            if ! prepare_uplink_interface wwan "$s_wwan_dis"; then
+            uci set network.wwan.disabled='0'
+            uci set network.wwan.auto='1'
+            uci set network.wwan.defaultroute='0'
+            uci set network.wwan.peerdns='0'
+            uci set network.wwan.metric='50'
+            if ! uci commit network; then
                 _rollback_failed_cutover wifi_only
                 return 1
             fi
+            ubus call network reload >/dev/null 2>&1 9>&- || true
             wireless_mutated=1
             if ! F50PRO_ASYNC_WIFI_RELOAD=0 apply_repeater_wifi_profile; then
                 _rollback_failed_cutover wifi_only
@@ -2659,16 +2643,14 @@ apply_data_mode_internal() {
             return 1
         fi
         iw dev "$wwan_dev" set power_save off >/dev/null 2>&1 || true
-        if ! {
-            uci set network.wan.disabled='0' &&
-            uci set network.wan.auto='0' &&
-            uci set network.wwan.disabled='0' &&
-            uci set network.wwan.auto='1' &&
-            uci set network.wwan.defaultroute='1' &&
-            uci set network.wwan.peerdns='1' &&
-            uci set network.wwan.metric='10' &&
-            uci commit network
-        }; then
+        uci set network.wan.disabled='0'
+        uci set network.wan.auto='0'
+        uci set network.wwan.disabled='0'
+        uci set network.wwan.auto='1'
+        uci set network.wwan.defaultroute='1'
+        uci set network.wwan.peerdns='1'
+        uci set network.wwan.metric='10'
+        if ! uci commit network; then
             _rollback_failed_cutover wifi_only
             return 1
         fi
@@ -2680,16 +2662,14 @@ apply_data_mode_internal() {
             LAST_MODE_ERR_MSG="出口路由正被其它网络事件更新，已回滚到原网络配置，请稍后重试"
             return 1
         fi
-        if ! managed_primary_metric || {
-            ! ip -4 route replace default via "$wwan_gw" dev "$wwan_dev" src "$wwan_ip" metric 10 2>/dev/null &&
-            ! ip -4 route replace default via "$wwan_gw" dev "$wwan_dev" metric 10 2>/dev/null
-        }; then
+        if ! ip -4 route replace default via "$wwan_gw" dev "$wwan_dev" src "$wwan_ip" metric 10 2>/dev/null &&
+           ! ip -4 route replace default via "$wwan_gw" dev "$wwan_dev" metric 10 2>/dev/null; then
             _rollback_failed_cutover wifi_only
             LAST_MODE_ERR_CODE="wwan_route_failed"
             LAST_MODE_ERR_MSG="Wi-Fi 默认路由设置失败，未执行旧链路清理"
             return 1
         fi
-        if ! prune_uplink_v4 "$wwan_dev" 10 40 || ! apply_uplink_guard wifi_only; then
+        if ! apply_uplink_guard wifi_only; then
             _rollback_failed_cutover wifi_only
             LAST_MODE_ERR_CODE="uplink_guard_failed"
             LAST_MODE_ERR_MSG="切换规则加载失败，已回滚到原网络配置"
@@ -2720,10 +2700,15 @@ apply_data_mode_internal() {
             did_pre_wan_up=1
             log_msg "data-mode[cell_only]: Make-Before-Break pre-bringing up cellular wan while Wi-Fi stays active"
             apply_uplink_guard wifi_pre_cell || true
-            if ! prepare_uplink_interface wan "$s_wan_dis"; then
+            uci set network.wan.disabled='0'
+            uci set network.wan.auto='1'
+            uci set network.wan.defaultroute='1'
+            uci set network.wan.metric='10'
+            if ! uci commit network; then
                 _rollback_failed_cutover cell_only
                 return 1
             fi
+            ubus call network reload >/dev/null 2>&1 9>&- || true
             ifup wan >/dev/null 2>&1 9>&- || true
             i=0
             while [ "$i" -lt 16 ]; do
@@ -2750,22 +2735,20 @@ apply_data_mode_internal() {
         fi
         # Cache current Wi-Fi gateway before setting defaultroute=0 so switching back to Wi-Fi is instant!
         wwan_is_ready_now >/dev/null 2>&1 || true
-        local wwan_auto=0
+        uci set network.wan.disabled='0'
+        uci set network.wan.auto='1'
+        uci set network.wan.defaultroute='1'
+        uci set network.wan.metric='10'
+        uci set network.wwan.disabled='0'
         if [ "$UPLINK_SWITCH_MODE" = "seamless" ]; then
-            wwan_auto=1
+            uci set network.wwan.auto='1'
+        else
+            uci set network.wwan.auto='0'
         fi
-        if ! {
-            uci set network.wan.disabled='0' &&
-            uci set network.wan.auto='1' &&
-            uci set network.wan.defaultroute='1' &&
-            uci set network.wan.metric='10' &&
-            uci set network.wwan.disabled='0' &&
-            uci set network.wwan.auto="$wwan_auto" &&
-            uci set network.wwan.defaultroute='0' &&
-            uci set network.wwan.peerdns='0' &&
-            uci set network.wwan.metric='50' &&
-            uci commit network
-        }; then
+        uci set network.wwan.defaultroute='0'
+        uci set network.wwan.peerdns='0'
+        uci set network.wwan.metric='50'
+        if ! uci commit network; then
             _rollback_failed_cutover cell_only
             return 1
         fi
@@ -2779,7 +2762,7 @@ apply_data_mode_internal() {
             return 1
         fi
         set_sipa_ra_defrtr 1
-        if ! managed_primary_metric || ! ip -4 route replace default dev "$wan_dev" metric 10 2>/dev/null; then
+        if ! ip -4 route replace default dev "$wan_dev" metric 10 2>/dev/null; then
             _rollback_failed_cutover cell_only
             LAST_MODE_ERR_CODE="wan_route_failed"
             LAST_MODE_ERR_MSG="蜂窝默认路由设置失败，未执行旧链路清理"
@@ -2788,7 +2771,7 @@ apply_data_mode_internal() {
         if ip -6 -o addr show dev "$wan_dev" scope global 2>/dev/null | grep -q 'inet6 '; then
             ip -6 route replace default dev "$wan_dev" metric 100 2>/dev/null || true
         fi
-        if ! prune_uplink_v4 "$wan_dev" 10 50 || ! apply_uplink_guard cell_only; then
+        if ! apply_uplink_guard cell_only; then
             _rollback_failed_cutover cell_only
             LAST_MODE_ERR_CODE="uplink_guard_failed"
             LAST_MODE_ERR_MSG="切换规则加载失败，已回滚到原网络配置"
@@ -3278,7 +3261,7 @@ act_data_mode_set() {
 }
 
 act_data_mode_toggle() {
-    local quiet_led="${1:-0}" cur_mode sta_ssid
+    local quiet_led="${1:-0}" cur_mode sta_ssid i
     cur_mode="$(get_current_data_mode)"
     if [ "$cur_mode" = "wifi_first" ]; then
         [ "$quiet_led" = "1" ] || led_anim_start net double_yellow 15
@@ -3303,6 +3286,12 @@ act_data_mode_toggle() {
             mode_refuse "apply_failed" "切换至 Wi-Fi 中继优先模式失败，请重试" "$quiet_led"
             return $?
         fi
+        i=0
+        while [ "$i" -lt 8 ]; do
+            ip -4 route show default 2>/dev/null | head -n 1 | grep -qE 'dev (phy0-sta0|wwan)' && break
+            sleep 1
+            i=$((i + 1))
+        done
         [ "$quiet_led" = "1" ] || { led_anim_wait_min_sec 2; led_anim_stop; }
         led_notify_refresh
         return 0
@@ -3662,22 +3651,6 @@ reconcile_persisted_mode_with_uci() {
         uci_mode="dual"
     fi
     saved="$(cat "$MODE_FILE" 2>/dev/null || true)"
-    # Legacy interrupted wifi_only -> cell_only preparation persisted both
-    # defaults at metric 10. Neither supported dual mode writes that pair.
-    # Preserve the old exclusive intent, never infer it from metrics alone.
-    if [ "$saved" = wifi_only ] && [ "$uci_mode" = dual ] &&
-       [ "$(uci -q get network.wan.metric || true)" = 10 ] &&
-       [ "$(uci -q get network.wwan.metric || true)" = 10 ]; then
-        if uci set network.wan.auto='0' && uci commit network; then
-            log_msg "boot-check: restored wifi_only after interrupted cellular preparation"
-        else
-            log_msg "boot-check: WARN could not persist wifi_only recovery; keeping exclusive guard"
-        fi
-        route_lock_release
-        ifdown wan >/dev/null 2>&1 9>&- || true
-        ifdown wan6 >/dev/null 2>&1 9>&- || true
-        return 0
-    fi
     if [ "$uci_mode" = "dual" ]; then
         if [ -f "$MODE_FILE" ]; then
             rm -f "$MODE_FILE" 2>/dev/null || true
@@ -4090,200 +4063,18 @@ print(sprintf("%J\n", payload));
 ' "$cur_mode" "$oc_en" "$oc_run" "$ts_run" "$usb_adm" "$active_card" "$vw_cards" "$vw_prot" "$STATE_FILE" "$QOS_FILE" "$board" "$allow_partial" "$PROBE_STATE_FILE"
 }
 
-# A network reload may legitimately be a no-op after a round trip through
-# cell_only. Its manual STA flush and metric-10 route are invisible to netifd.
-# Only touch F50's main-table defaults. A foreign route at the target metric
-# must never be displaced. Keep a working default until its replacement exists.
-default_owner() {
-    local routes
-    routes="$(ip -4 route show default 2>/dev/null)" || return 1
-    printf '%s\n' "$routes" | awk -v m="$1" '
-        $1 == "default" {
-            dev=""; via="-"; metric=0
-            for (i=2; i<=NF; i++) {
-                if ($i=="dev") dev=$(i+1)
-                if ($i=="via") via=$(i+1)
-                if ($i=="metric") metric=$(i+1)
-            }
-            if (metric==m) {
-                if (++count>1 || !dev || /nexthop|linkdown/) exit 1
-                print dev,via
-            }
-        }'
-}
-
-managed_primary_metric() {
-    local owner
-    owner="$(default_owner 10)" || return 1
-    case "$owner" in
-        ""|"phy0-sta0 "*) return 0 ;;
-        *) printf '%s\n' "$owner" | grep -Eq '^sipa_eth[0-9]+ -$' ;;
-    esac
-}
-
-ensure_uplink_v4() {
-    local dev="$1" metric="$2" gw="${3:--}" owner
-    owner="$(default_owner "$metric")" || return 1
-    [ "$owner" != "$dev $gw" ] || return 0
-    case "$owner" in
-        ""|"phy0-sta0 "*|"$dm_wan_dev -") ;;
-        *) return 1 ;;
-    esac
-    if [ "$gw" = "-" ]; then
-        ip -4 route replace default dev "$dev" metric "$metric" 2>/dev/null || return 1
-    else
-        ip -4 route replace default via "$gw" dev "$dev" metric "$metric" 2>/dev/null || return 1
-    fi
-    owner="$(default_owner "$metric")" && [ "$owner" = "$dev $gw" ]
-}
-
-# Each managed device alternates between primary (10) and its standby
-# metric ($3). Delete only the obsolete one after verifying the new route.
-prune_uplink_v4() {
-    local dev="$1" keep="$2" old="$3" owner
-    owner="$(default_owner "$keep")" && [ "${owner%% *}" = "$dev" ] || return 1
-    if [ "$keep" = "$old" ]; then old=10; fi
-    owner="$(default_owner "$old")" || return 1
-    [ "${owner%% *}" = "$dev" ] || return 0
-    ip -4 route del default dev "$dev" metric "$old" 2>/dev/null || return 1
-    owner="$(default_owner "$old")" && [ "${owner%% *}" != "$dev" ]
-}
-
-DUAL_DEVICE=""
-DUAL_FALLBACK=false
-
-# Called under the route lock with the values read by settle_dual_v4.
-repair_dual_v4() {
-    local selected owner
-    [ "$(get_current_data_mode)" = "$want_mode" ] || return 1
-    [ "$(cat "$UPLINK_GEN_FILE" 2>/dev/null)" = "$dm_gen" ] || return 1
-    # Install the standby metric before switching metric 10 to its new owner.
-    if [ "$wwan_m" = 40 ] && [ -n "$sta_gw" ]; then
-        ensure_uplink_v4 phy0-sta0 "$wwan_m" "$sta_gw" || return 1
-    fi
-    if [ -n "$dm_wan_dev" ]; then
-        ensure_uplink_v4 "$dm_wan_dev" "$wan_m" || return 1
-    fi
-    if [ "$wwan_m" = 10 ] && [ -n "$sta_gw" ]; then
-        ensure_uplink_v4 phy0-sta0 "$wwan_m" "$sta_gw" || return 1
-    fi
-    if [ -n "$dm_wan_dev" ]; then
-        prune_uplink_v4 "$dm_wan_dev" "$wan_m" 50 || return 1
-    fi
-    if [ -n "$sta_gw" ]; then
-        prune_uplink_v4 phy0-sta0 "$wwan_m" 40 || return 1
-    fi
-    # L3 lookup only; sends no packet. Do not infer the actual path from UCI.
-    selected="$(ip -4 route get 223.5.5.5 2>/dev/null)" || return 1
-    selected="$(printf '%s\n' "$selected" | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev")print $(i+1)}')"
-    if [ -n "$sta_gw" ] && { [ "$want_mode" = wifi_first ] || [ -z "$dm_wan_dev" ]; }; then
-        [ "$selected" = phy0-sta0 ] || return 1
-        owner="$(default_owner "$wwan_m")" && [ "$owner" = "$selected $sta_gw" ] || return 1
-    else
-        [ -n "$dm_wan_dev" ] && [ "$selected" = "$dm_wan_dev" ] || return 1
-        owner="$(default_owner "$wan_m")" && [ "$owner" = "$selected -" ] || return 1
-    fi
-    DUAL_DEVICE="$selected"
-}
-
-# Use the current association and DHCP data, never the saved gateway of a
-# previous AP. Returning 2 means the association or DHCP may still be settling.
-settle_dual_v4() {
-    local wan sta link addr sta_gw="" dm_wan_dev="" rc=0
-    wan="$(ubus -t 2 call network.interface.wan status 2>/dev/null)" || return 2
-    case "$(printf '%s' "$wan" | jsonfilter -e '@.up' 2>/dev/null)" in
-        true)
-            dm_wan_dev="$(printf '%s' "$wan" | jsonfilter -e '@.l3_device' 2>/dev/null)" || return 2
-            printf '%s\n' "$dm_wan_dev" | grep -Eq '^sipa_eth[0-9]+$' || return 1
-            addr="$(printf '%s' "$wan" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)"
-            [ -n "$addr" ] || dm_wan_dev=""
-            ;;
-        false) ;;
-        *) return 2 ;;
-    esac
-    link="$(iw dev phy0-sta0 link 2>/dev/null || true)"
-    case "$link" in
-        *"Connected to "*)
-            sta="$(ubus -t 2 call "network.interface.$sta_net" status 2>/dev/null)" || return 2
-            [ "$(printf '%s' "$sta" | jsonfilter -e '@.up' 2>/dev/null)" = true ] || return 2
-            [ "$(printf '%s' "$sta" | jsonfilter -e '@.l3_device' 2>/dev/null)" = phy0-sta0 ] || return 1
-            addr="$(printf '%s' "$sta" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)" || return 2
-            [ -n "$addr" ] || return 2
-            ip -4 addr show dev phy0-sta0 2>/dev/null | awk -v ip="$addr" '
-                $1=="inet" {split($2,a,"/"); if(a[1]==ip) found=1} END {exit !found}' || return 2
-            # A DHCP /1 may also have target 0.0.0.0. Require a default
-            # prefix and parse each source independently (no cached gateway).
-            local expr
-            for expr in '@.route[@.mask=0].nexthop' '@.inactive.route[@.mask=0].nexthop' '@.data.router'; do
-                sta_gw="$(printf '%s' "$sta" | jsonfilter -e "$expr" 2>/dev/null |
-                    awk -F. 'NF==4 && $1>0 && $1<224 && $1!=127 {for(i=1;i<=4;i++) if($i!~/^[0-9]+$/ || $i>255) next; print;exit}')"
-                [ -z "$sta_gw" ] || break
-            done
-            [ -n "$sta_gw" ] || return 2
-            ;;
-        *"Not connected"*) ;;
-        *) [ -z "$sta_ssid" ] || return 2 ;;
-    esac
-    [ -n "$dm_wan_dev$sta_gw" ] || return 2
-    route_lock_acquire || return 1
-    repair_dual_v4 || rc=1
-    route_lock_release
-    return "$rc"
-}
-
-# An unreadable ruleset cannot establish that the old exclusive guard is gone.
-dual_guard_state() {
-    local tables rules
-    tables="$(nft list tables 2>/dev/null)" || return 1
-    if ! printf '%s\n' "$tables" | grep -qxF 'table inet f50pro_uplink_guard'; then
-        echo absent
-        return 0
-    fi
-    rules="$(nft list table inet f50pro_uplink_guard 2>/dev/null)" || return 1
-    case "$rules" in
-        *'iifname "phy0-sta0"'*|*'iifname "sipa_eth*"'*) echo exclusive ;;
-        *'icmpv6 type no-route'*|*'icmpv6 no-route'*) echo standby ;;
-        *) return 1 ;;
-    esac
-}
-
-# A reload may have reached netifd even if the caller saw a timeout. Keep
-# the original key lock throughout, but release the route lock before reload.
-rollback_dual_commit() {
-    local saved
-    _restore_network_uplinks "$sta_net"
-    uci commit network || log_msg "dual-mode: cannot persist rollback"
-    if [ -n "$dm_gen" ]; then
-        if [ "$old_gen" = __ABSENT__ ]; then
-            rm -f "$UPLINK_GEN_FILE" || log_msg "dual-mode: failed to remove generation"
-        else
-            saved="$UPLINK_GEN_FILE.tmp.$$"
-            printf '%s\n' "$old_gen" > "$saved" && mv -f "$saved" "$UPLINK_GEN_FILE" ||
-                log_msg "dual-mode: cannot restore generation"
-        fi
-    fi
-    if [ "$marker_removed" = 1 ] && [ -n "$old_marker" ]; then
-        saved="$MODE_FILE.tmp.$$"
-        printf '%s\n' "$old_marker" > "$saved" && mv -f "$saved" "$MODE_FILE" ||
-            log_msg "dual-mode: cannot restore exclusive mode"
-    fi
-    if [ "$guard_touched" = 1 ] && [ -n "$old_guard_mode" ]; then
-        apply_uplink_guard "$old_guard_mode" || log_msg "dual-mode: cannot restore guard"
-    fi
-    route_lock_release
-    ubus -t 4 call network reload >/dev/null 2>&1 9>&- || log_msg "dual-mode: rollback reload failed"
-}
-
 apply_dual_uplink_mode() {
     local want_mode="$1" sta_net="" wan_m=10 wwan_m=40 sta_ssid="" sta_dis="0"
-    local dm_wan_st="" dm_wan_up="false" dm_gen="" tries=0 rc=0
-    local old_marker="" old_gen=__ABSENT__ marker_removed=0 guard_touched=0 old_guard_mode=clear guard=""
-    local s_wan_dis s_wan_auto s_wan_def s_wan_met
-    local s_wwan_dis s_wwan_auto s_wwan_def s_wwan_peer s_wwan_met
+    local dm_wan_st="" dm_wan_up="false" dm_wan_dev="" dm_wan_v4=""
     if [ -e "$RUN/mu300/f50pro-switch-incomplete" ] && [ ! -d "$RUN/unisoc-data-sim-switch" ]; then
         log_msg "dual-mode[$want_mode]: detected stale f50pro-switch-incomplete without active switch; running radio-on reconciliation"
         "$BIN/mobile-data" radio-on >/dev/null 2>&1 9>&- || true
     fi
+    bump_uplink_gen >/dev/null
+    rm -f "$MODE_FILE"
+    apply_uplink_guard clear || true
+    set_sipa_ra_defrtr 1
+    iw dev phy0-sta0 set power_save off >/dev/null 2>&1 || true
     sta_net="$(ucode -e '
 import * as uci from "uci";
 let c = uci.cursor();
@@ -4299,106 +4090,47 @@ print(net || "wwan");
         wan_m=50
         wwan_m=10
     fi
-    # Do not expose the old exclusive link until every UCI write succeeded.
-    # Restore just our options on failure; leave unrelated pending edits alone.
-    _snapshot_network_uplinks "$sta_net"
-    [ ! -f "$MODE_FILE" ] || old_marker="$(cat "$MODE_FILE")" || return 1
-    [ ! -f "$UPLINK_GEN_FILE" ] || old_gen="$(cat "$UPLINK_GEN_FILE")" || return 1
-    route_lock_acquire || return 1
-    if ! {
-        uci set network.wan.disabled='0' &&
-        uci set network.wan.auto='1' &&
-        uci set network.wan.defaultroute='1' &&
-        uci set network.wan.metric="$wan_m" &&
-        uci set "network.${sta_net}.disabled=0" &&
-        uci set "network.${sta_net}.auto=1" &&
-        uci set "network.${sta_net}.defaultroute=1" &&
-        uci set "network.${sta_net}.peerdns=1" &&
-        uci set "network.${sta_net}.metric=$wwan_m" &&
-        uci commit network
-    }; then
-        _restore_network_uplinks "$sta_net"
-        route_lock_release
-        return 1
-    fi
-    # Retain the old exclusive marker, guard and generation until reload
-    # succeeds. The key lock serializes other switches; never wait for netifd
-    # while holding the hotplug lock.
-    route_lock_release
-    if ! ubus -t 4 call network reload >/dev/null 2>&1 9>&- || ! route_lock_acquire; then
-        rollback_dual_commit
-        return 1
-    fi
-    if ! guard="$(dual_guard_state)" || ! dm_gen="$(bump_uplink_gen)" || ! rm -f "$MODE_FILE"; then
-        rollback_dual_commit
-        return 1
-    fi
-    marker_removed=1
-    case "$guard" in
-        exclusive) old_guard_mode="$old_marker" ;;
-        standby) old_guard_mode=wifi_first_v6_standby ;;
-    esac
-    if [ "$guard" != absent ]; then
-        guard_touched=1
-        if ! nft delete table inet f50pro_uplink_guard >/dev/null 2>&1 ||
-           [ "$(dual_guard_state)" != absent ]; then
-            rollback_dual_commit
-            return 1
-        fi
-    fi
-    set_sipa_ra_defrtr 1
-    route_lock_release
-    iw dev phy0-sta0 set power_save off >/dev/null 2>&1 || true
+    uci set network.wan.disabled='0'
+    uci set network.wan.auto='1'
+    uci set network.wan.defaultroute='1'
+    uci set network.wan.metric="$wan_m"
+    uci set "network.${sta_net}.disabled=0"
+    uci set "network.${sta_net}.auto=1"
+    uci set "network.${sta_net}.defaultroute=1"
+    uci set "network.${sta_net}.peerdns=1"
+    uci set "network.${sta_net}.metric=$wwan_m"
+    uci commit network || return 1
     sta_ssid="$(uci -q get wireless.wwan_sta.ssid || true)"
     sta_dis="$(uci -q get wireless.wwan_sta.disabled || echo 0)"
     if [ -n "$sta_ssid" ] && [ "$sta_dis" = "1" ]; then
         F50PRO_ASYNC_WIFI_RELOAD=1 apply_repeater_wifi_profile
     fi
+    ubus call network reload >/dev/null 2>&1 9>&- || true
     dm_wan_st="$(ubus -t 3 call network.interface.wan status 2>/dev/null || true)"
-    dm_wan_up="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.up' 2>/dev/null || true)"
+    dm_wan_up="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.up' 2>/dev/null || echo false)"
     if [ "$dm_wan_up" = "true" ]; then
-        ubus -t 2 call network.interface.wan renew >/dev/null 2>&1 9>&- || true
+        ubus call network.interface.wan renew >/dev/null 2>&1 9>&- || true
+        dm_wan_dev="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.l3_device' 2>/dev/null || true)"
+        [ -n "$dm_wan_dev" ] || dm_wan_dev="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@.device' 2>/dev/null || true)"
+        dm_wan_v4="$(printf '%s' "$dm_wan_st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)"
+        if [ -n "$dm_wan_dev" ] && [ -n "$dm_wan_v4" ]; then
+            if route_lock_acquire; then
+                if [ "$(get_current_data_mode)" = "$want_mode" ] && [ -z "$(ip -4 route show default dev "$dm_wan_dev" 2>/dev/null || true)" ]; then
+                    ip -4 route replace default dev "$dm_wan_dev" metric "$wan_m" 2>/dev/null || true
+                    log_msg "dual-mode[$want_mode]: restored missing IPv4 default route via $dm_wan_dev (metric $wan_m)"
+                fi
+                route_lock_release
+            fi
+        fi
+        if [ "$want_mode" = "cell_first" ] || ! sta_has_live_default_route "" ""; then
+            if [ -f /tmp/resolv.conf.d/resolv.conf.auto ] && ! grep -q '^# Interface wan$' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null; then
+                sync_active_resolv wan
+            fi
+        fi
     else
         ensure_cellular_wan_up "dual-mode[$want_mode]" 1
     fi
-    DUAL_DEVICE=""
-    DUAL_FALLBACK=false
-    while :; do
-        rc=0
-        settle_dual_v4 || rc=$?
-        [ "$rc" != 0 ] || break
-        if [ "$rc" != 2 ] || [ "$tries" -ge 4 ] ||
-           [ "$(get_current_data_mode)" != "$want_mode" ]; then
-            reconcile_dual_uplink_ipv6 "" ""
-            log_msg "dual-mode[$want_mode]: applied configuration but failed route verification"
-            return 1
-        fi
-        if [ "$tries" = 0 ] && iw dev phy0-sta0 link 2>/dev/null | grep -q 'Connected to '; then
-            ubus -t 2 call "network.interface.$sta_net" renew >/dev/null 2>&1 9>&- || true
-        fi
-        tries=$((tries+1))
-        sleep 1
-    done
-    case "$want_mode:$DUAL_DEVICE" in
-        wifi_first:phy0-sta0|cell_first:sipa_eth*) ;;
-        *) DUAL_FALLBACK=true; log_msg "dual-mode[$want_mode]: preferred route unavailable, using $DUAL_DEVICE" ;;
-    esac
-    local dns_iface=wan
-    [ "$DUAL_DEVICE" != phy0-sta0 ] || dns_iface="$sta_net"
-    if ! grep -qxF "# Interface $dns_iface" /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null; then
-        sync_active_resolv "$dns_iface"
-    fi
     reconcile_dual_uplink_ipv6 "" ""
-    # A leftover exclusive firewall guard or late mode change invalidates
-    # the result even if the kernel reported the right IPv4 route earlier.
-    [ "$(get_current_data_mode)" = "$want_mode" ] &&
-        [ "$(cat "$UPLINK_GEN_FILE" 2>/dev/null)" = "$dm_gen" ] || return 1
-    guard="$(dual_guard_state)" || return 1
-    if [ "$want_mode:$DUAL_DEVICE" = "wifi_first:phy0-sta0" ]; then
-        [ "$guard" = standby ] || return 1
-    else
-        [ "$guard" = absent ] || return 1
-    fi
     if [ "${F50PRO_NO_ASYNC_RS:-0}" != "1" ]; then
         ( sleep 2; "${F50PRO_KEY_DISPATCH:-/usr/libexec/f50pro-key-dispatch.sh}" reconcile-dual-ipv6 retry reload >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 9>&- 5>&- &
     fi
@@ -4472,7 +4204,7 @@ case "$cmd" in
         log_msg "route-mode[$want_mode]: triggered via LuCI/RPCD"
         if [ "$want_mode" = "cell_first" ] || [ "$want_mode" = "wifi_first" ]; then
             if apply_dual_uplink_mode "$want_mode"; then
-                printf '{"ok":1,"mode":"%s","route_device":"%s","fallback":%s}\n' "$want_mode" "$DUAL_DEVICE" "$DUAL_FALLBACK"
+                printf '{"ok":1,"mode":"%s"}\n' "$want_mode"
                 exit 0
             else
                 printf '{"ok":0,"code":"apply_failed","error":"切换双网热备出口模式失败"}\n'

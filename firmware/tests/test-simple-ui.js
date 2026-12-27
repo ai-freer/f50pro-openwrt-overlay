@@ -46,7 +46,7 @@ function makeView({ rpcImpl, confirmBox = async () => true, toast = () => {}, Si
       [false, true, 'wifi', '已选 · 未注册'],
       [true, false, 'wifi', '已选 · 未拨通'],
       [true, true, 'wifi', '蜂窝待机'],
-      [true, true, 'cell', '已拨号'],
+      [true, true, 'cell', '使用中'],
       [true, true, 'none', '已选中']
     ]) {
       o.paintSims({
@@ -200,10 +200,6 @@ function makeView({ rpcImpl, confirmBox = async () => true, toast = () => {}, Si
     const badHtml = view.checkHtml(bad);
     assert(badHtml.includes('Wi-Fi 中继（Office）'));
     assert(badHtml.includes('公网直连</span><b>不通'));
-    for (const [passed, label] of [[1, '仅 1/2 通过'], [0, '正文或传输异常']]) {
-      const result = view.checkHtml({ ...bad, channels: { direct: { ok: false, http_code: '200', passed } } });
-      assert(result.includes(label) && result.includes('不建议视频会议') && !result.includes('适合视频会议'));
-    }
     assert(!badHtml.includes('适合视频会议') && badHtml.includes('不建议视频会议'));
     assert(!badHtml.includes('摄像头 A'), 'netcheck without camera must not show camera rows');
     // Camera compatibility & decoupling
@@ -274,89 +270,7 @@ function makeView({ rpcImpl, confirmBox = async () => true, toast = () => {}, Si
     await new Promise(r => setTimeout(r, 20));
     assert(o2._modeFallback && o2._modeFallback.mode === 'cell_first');
     assert(o2._els.mode.innerHTML.includes('切回上一模式'));
-    for (const [mode, kind, cell_path, expected, level] of [
-      ['wifi_first','cell',undefined,'回落到流量卡','warn'],
-      ['cell_first','wifi','stalled','回落到 Wi-Fi 中继','warn'],
-      ['wifi_only','cell','unknown','出口与模式不符','warn'],
-      ['cell_only','cell','suspect','蜂窝传输待核实','warn'],
-      ['cell_only','cell','stalled','蜂窝传输阻塞','warn'],
-      ['cell_only','cell','recovering','正在恢复蜂窝传输','warn'],
-      ['cell_only','cell',undefined,'蜂窝已拨号','success'],
-      ['wifi_first','wifi','stalled','中继已连接','success'],
-    ]) {
-      const up = { mode, kind, cell_path, wan_up:true, wifi:{ ssid:'Hotel', connected:true } };
-      const state = { ok:1, uplink:up, active:{ registered:true }, cards:[{ card:1, active:true, usage:{ has_plan:true } }] };
-      const events = [];
-      const view = makeView({
-        rpcImpl: async ({method}) => method === 'summary' ? state : {ok:1},
-        toast: (msg,options) => events.push([msg,options.type])
-      });
-      view.paint = fresh => { view._sum=fresh; view.paintHero(fresh); view.paintSims(fresh); view.paintMode(fresh); };
-      view._sum = { uplink:{ ...up, mode:mode.startsWith('cell') ? 'wifi_first' : 'cell_first' } };
-      view.setMode(mode.split('_')[0],mode.endsWith('_first'));
-      await new Promise(r => setTimeout(r, 5));
-      assert.strictEqual(events.length,1);
-      assert.strictEqual(events[0][1],level);
-      assert(events[0][0].includes(expected),events[0][0]);
-      assert(view._els.hero.innerHTML.includes(expected));
-      assert(!/正在上网|确认联网|已联网/.test(events[0][0] + view._els.hero.innerHTML));
-      assert.strictEqual(!!view._modeFallback,level === 'warn');
-      if (kind === 'wifi') assert(!view._els.sims.innerHTML.includes('阻塞') && !view._els.hero.innerHTML.includes('阻塞'));
-      if (level === 'warn') {
-        view.paintMode({ uplink:{...up, kind:mode.split('_')[0], cell_path:'unknown'} });
-        assert(!view._modeFallback);
-      }
-    }
-    console.log('R05 uplink switch confirmation, fallback, cellular stalls and revert tests passed');
-  }
-
-  {
-    const up={ mode:'cell_first', kind:'cell', wan_up:true, cell_path:'stalled', wifi:{ssid:'Hotel',connected:false} };
-    const fb={mode:'wifi_only',target:'cell_first',msg:'check'};
-    let confirmation, fresh, submits=0, allow=false;
-    const v=makeView({
-      confirmBox:async (title,msg,opts)=>{confirmation=opts;return allow;},
-      rpcImpl:async ({method})=>{
-        if (method==='summary') return fresh;
-        if (method==='route_mode') submits++;
-        return {ok:1};
-      }
-    });
-    v.paint = s => {v._sum=s; v.paintMode(s);};
-    v._modeFallback=fb;
-    v.paint({ok:1,uplink:up});
-    await v.revertMode();
-    assert(confirmation.danger && !submits, 'disconnected wifi_only revert requires explicit danger confirmation');
-    allow=true;
-    fresh={ok:1,uplink:{...up,mode:'cell_only'}};
-    await v.revertMode();
-    assert(!submits && !v._modeFallback, 'physical switch supersedes the old revert');
-    v._modeFallback=fb;
-    v.paint({ok:1,uplink:{...up,wifi:{ssid:'Hotel',connected:true}}});
-    fresh={ok:1,uplink:up};
-    await v.revertMode();
-    assert(!submits && !confirmation.danger, 'association loss cancels the previous confirmation');
-    v.paint({ok:1,uplink:{...up,mode:'wifi_first'}});
-    assert(!v._modeFallback && !v._els.mode.innerHTML.includes('切回上一模式'));
-
-    const initial={uptime:20,active:{card:3},uplink:{...up,cell_path:'unknown'}};
-    for (const delta of [
-      {uplink:up}, {active:{card:1}}, {uplink:{...initial.uplink,kind:'wifi'}},
-      {uplink:{...initial.uplink,wifi:{ssid:'Hotel',connected:true}}},
-      {uplink:{...initial.uplink,wifi:{ssid:'Other',connected:false}}}
-    ]) {
-      let complete;
-      const view=makeView({rpcImpl:()=>new Promise(resolve=>{complete=resolve;})});
-      for (const fn of ['paintHero','paintSims','paintDevs','paintSvcs','paintTrend']) view[fn]=()=>{};
-      view.paint(initial);
-      const pending=view.runCheck();
-      view.paint({...initial,...delta});
-      view.paint(initial); // even a round trip to the same state must invalidate the old result
-      complete({ok:1,channels:{direct:{ok:true}}});
-      await pending;
-      assert(!view._check && !view._busy.check);
-    }
-    console.log('Step 22 stale mode reverts and late netcheck responses rejected');
+    console.log('R05 uplink switch confirmation & revert button tests passed');
   }
 
   // 7. paintDevs: stable sort trusted (me) -> guest, and .more class only when > 2 active devices

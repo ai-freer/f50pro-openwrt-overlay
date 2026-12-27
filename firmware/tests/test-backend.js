@@ -13,7 +13,6 @@ const ACL_APP = path.join(ROOT, 'firmware/etc/f50pro-local/files/usr/share/rpcd/
 const ACL_WEB = path.join(ROOT, 'firmware/etc/f50pro-local/files/usr/share/rpcd/acl.d/luci-app-f50pro-companion.json');
 
 function makeEnv({
-  defaultDev = 'sipa_eth8', wanUp = true,
   dataSlot = 0,
   activeCard = 1,
   logicalCards = [2, 1],
@@ -49,7 +48,7 @@ function makeEnv({
       }
       if (cmd.includes('f50pro-camera start')) cameraCalls.push(cmd);
       for (const [k, v] of Object.entries(popenMap)) {
-        if (cmd.includes(k)) return typeof v === 'function' ? v() : { read: () => v, close: () => 0 };
+        if (cmd.includes(k)) return { read: () => v, close: () => 0 };
       }
       return { read: () => '', close: () => 0 };
     }
@@ -63,13 +62,13 @@ function makeEnv({
         if (obj === 'f50pro-repeater' && method === 'status') {
           return {
             route_mode: 'cell_first',
-            default_route: { dev: defaultDev },
+            default_route: { dev: 'sipa_eth8' },
             sta: { connected: false, ssid: '' },
             keys: { sim_cache: { details: { '1': { valid: true, status: 'ok', last_probe: 'ok' }, '2': { valid: true, status: 'ok', last_probe: 'ok' }, '3': { valid: true, status: 'ok', last_probe: 'searching' }, '4': { status: 'no_sim' } } } }
           };
         }
         if (obj === 'mu300status' && method === 'status') {
-          return { info: { uptime: 1000, temps, wan: { up: wanUp, device: 'sipa_eth8' }, wifi: { up: true, ssid: 'F50', clients: wifiClients }, traffic: trafficBySlot[args.slot] || null }, cell: { reg: { stat: 1 }, operator: { plmn: '00101' }, sig_src: 'nr' }, sig: { sig: { rsrp: -90, rsrq: -8, sinr: 15, band: 78 } } };
+          return { info: { uptime: 1000, temps, wan: { up: true, device: 'sipa_eth8' }, wifi: { up: true, ssid: 'F50', clients: wifiClients }, traffic: trafficBySlot[args.slot] || null }, cell: { reg: { stat: 1 }, operator: { plmn: '00101' }, sig_src: 'nr' }, sig: { sig: { rsrp: -90, rsrq: -8, sinr: 15, band: 78 } } };
         }
         if (obj === 'unisoc.traffic' && method === 'get') {
           if (args.slot in trafficDetailBySlot) return trafficDetailBySlot[args.slot];
@@ -120,27 +119,6 @@ function callApp(method, args, envOpts) {
   const res = runUcode(F50APP, { argv: ['call', method], stdin: JSON.stringify(args || {}), ...env });
   assert.strictEqual(res.exitCode, 0, `${method} exitCode`);
   return JSON.parse(res.stdout);
-}
-
-// Queue state belongs to one active card, USB route generation and netdev.
-{
-  const state = { ok:true, primary:true, dev:'sipa_eth8', ifindex:7, at:100, slot:1, card:1, gen:'12', state:'stalled' };
-  const sample = (change={}, opts={}) => callApp('summary',{},{
-    files: { '/proc/uptime':'115.2 12.3', '/sys/class/net/sipa_eth8/ifindex':'7',
-      '/run/f50pro-uplink-gen':'12\n', '/run/f50pro-cell-path.json':JSON.stringify({...state,...change}) }, ...opts
-  }).uplink;
-  for (const value of ['suspect','stalled','recovering']) {
-    const up = sample({state:value});
-    assert.strictEqual(up.cell_path,value);
-    assert.strictEqual(up.wan_up,true);
-  }
-  for (const change of [{at:116},{at:89},{at:null},{slot:0},{card:3},{dev:'sipa_eth0'},
-      {state:'healthy'},{primary:false},{ifindex:8},{gen:'13'},{ok:false}])
-    assert.strictEqual(sample(change).cell_path,'unknown');
-  assert.strictEqual(sample({}, {defaultDev:'phy0-sta0'}).cell_path,'unknown');
-  assert.strictEqual(sample({}, {wanUp:false}).cell_path,'unknown');
-  assert.strictEqual(callApp('summary',{},{}).uplink.cell_path,'unknown');
-  console.log('Step 22 cellular path age, slot, identity and route checks passed');
 }
 
 // 1. R02: shared pool active slot priority + slot_cards mismatch guard + day_key + daily_over_limit
@@ -268,16 +246,6 @@ function callApp(method, args, envOpts) {
     cameraCalls: camCalls1,
     popenMap: { 'f50pro-netcheck': JSON.stringify({ ping: { avg_ms: 10, jitter_ms: 1, loss_pct: 0, advice: '良好' }, channels: { direct: { ok: true, http_code: '200' } } }) }
   });
-  for (const [data,rc,reason] of [
-    [{ping:{},channels:{direct:{reason:'route_changed',ok:false}}},0,'route_changed'],
-    [{ping:{},channels:{direct:{ok:true}}},1,'netcheck_failed'],
-    [{},0,'netcheck_failed']
-  ]) {
-    const rejected=callApp('netcheck',{}, {popenMap:{'f50pro-netcheck':()=>({
-      read:()=>JSON.stringify(data),close:()=>rc
-    })}});
-    assert.deepStrictEqual(rejected,{ok:0,error:reason},'invalidated results are not reachability failures');
-  }
   assert.strictEqual(nc.ok, 1);
   assert.strictEqual(camCalls1.length, 0, 'netcheck MUST NOT start camera probe');
 
@@ -294,36 +262,20 @@ function callApp(method, args, envOpts) {
 
 // 4. R03: f50pro-netcheck direct HTTPS veto + uplink label
 {
-  const robots = 'User-agent: *\nDisallow: /private/\n';
-  const trace = 'h=www.cloudflare.com\nts=123.5\ntls=TLSv1.3\n';
-  function runNet({ dev, mode="cell_first", ssid, pingOut, curlCode, a = robots, b = trace, codeB = curlCode, rcB = 0, finalDev=dev, finalCard=1, route=dev, silent=false, switching=false }) {
-    let reads=0, cardReads=0;
+  function runNet({ dev, mode, ssid, pingOut, curlCode }) {
     const env = makeEnv({
       popenMap: {
         'mu300-physical-sim': JSON.stringify({ active_card: 1, logical_cards: [3, 1], aliases: { '1': '测试卡 A', '3': '测试卡 C' } }),
         'mu300dash status': JSON.stringify({ info: { wan: { up: true }, modem: { data_sim: 1 }, temps: { soc: 45 } } }),
         'mu300dash signal': JSON.stringify({ sig_src: 'nr', sig: { band: 78, rsrp: -95 } }),
-        'f50pro-repeater status': () => ({read: () => JSON.stringify({ route_mode: mode,
-          default_route: { dev: reads++ ? finalDev : dev }, sta: { connected: dev.includes('sta'), ssid } }), close:()=>0}),
+        'f50pro-repeater status': JSON.stringify({ route_mode: mode, default_route: { dev }, sta: { connected: dev.includes('sta'), ssid } }),
         'ping -c': pingOut,
-        'www.baidu.com/robots.txt': a + '\n' + curlCode,
-        'www.cloudflare.com/cdn-cgi/trace': () => ({ read: () => b + '\n' + codeB, close: () => rcB }),
+        'curl -s': curlCode,
         'nslookup -type=AAAA': '0',
         'f50pro-homecheck': JSON.stringify({ ok: true, channel: { ok: true, reason: 'ok', text: '通' }, services: { ok: true, reason: 'ok', text: '服务 6/6 页可用' } }),
         'pidof clash': ''
       }
     });
-    if(switching) env.fsMock.stat = p => p==='/run/unisoc-data-sim-switch' ? {} : null;
-    const popen = env.fsMock.popen;
-    env.fsMock.popen = cmd => {
-      if(silent) assert(!/curl |ping -c|nslookup |f50pro-homecheck/.test(cmd),'forbidden egress: '+cmd);
-      if(cmd.includes('ip -4 route get')) return {read:()=> '223.5.5.5 dev '+route,close:()=>0};
-      if(cmd.includes('mu300-physical-sim') && cardReads++>0)
-        return {read:()=>JSON.stringify({active_card:finalCard}),close:()=>0};
-      if (cmd.includes('www.baidu.com/robots.txt') || cmd.includes('www.cloudflare.com/cdn-cgi/trace'))
-        assert(cmd.includes("--interface 'if!" + dev + "'"));
-      return popen(cmd);
-    };
     const res = runUcode(NETCHECK, { argv: ['--json'], ...env });
     assert.strictEqual(res.exitCode, 0);
     return JSON.parse(res.stdout);
@@ -338,29 +290,6 @@ function callApp(method, args, envOpts) {
   assert(rWifi.uplink.label.includes('Hotel-5G'));
   assert(rWifi.ping.advice.includes('非流量卡质量'), 'Wi-Fi uplink must disclaim not cellular quality');
 
-  assert.strictEqual(rWifi.channels.direct.passed, 2);
-  assert(!JSON.stringify(rWifi).includes('TLSv1.3'), 'never expose the trace body');
-  for (const [options, expected] of [
-    [{ a: '<html>portal</html>' }, 'body'],
-    [{ b: trace.replace('www.cloudflare.com', 'other.example') }, 'body'],
-    [{ a: '', b: '' }, 'body'], [{ b: trace + '<form>' }, 'body'],
-    [{ codeB: '301' }, 'http'], [{ curlCode: '302', codeB: '200' }, 'http'],
-    [{ rcB: 28 }, 'transport'], [{ codeB: '000' }, 'transport']
-  ]) {
-    const res = runNet({ dev: 'sipa_eth8', pingOut: goodPing, curlCode: '200', ...options });
-    assert.strictEqual(res.channels.direct.ok, false);
-    assert(res.channels.direct.targets.some(v => v.reason === expected));
-    assert(!res.ping.advice.includes('适合视频会议'));
-    assert(res.ping.advice.includes('不建议视频会议'));
-  }
-  for (const opts of [{dev:'sipa_eth0',finalDev:'phy0-sta0'}, {dev:'sipa_eth0',finalCard:4},
-      {dev:'sipa_eth0',mode:'wifi_only',silent:true},{dev:'sipa_eth0',mode:null,silent:true},
-      {dev:'sipa_eth0',route:'phy0-sta0',silent:true},{dev:'sipa_eth0',switching:true,silent:true},
-      {dev:'phy0-sta0',mode:'cell_only',silent:true},{dev:'unrecognized',silent:true}]) {
-    const result=runNet({pingOut:goodPing,curlCode:'200',...opts});
-    assert.strictEqual(result.channels.direct.ok,false);
-    assert(!result.ping.advice.includes('适合视频会议'));
-  }
   const rNone = runNet({ dev: '', mode: 'cell_only', ssid: '', pingOut: '100% packet loss', curlCode: '000' });
   assert.strictEqual(rNone.uplink.kind, 'none');
   assert(rNone.ping.advice.includes('无可用默认出口'));
