@@ -501,15 +501,15 @@ verify_home() {
                 if [ -n "$dest_ip" ]; then
                     line="$(printf '%s\n' "$rules" | grep -F "ip daddr $dest_ip " | grep -F "$p dport $port " | grep -F 'jump accept_to_tailscale' || true)"
                     if [ -z "$line" ] && printf '%s\n' "$rules" | grep -qF 'ip daddr '; then
-                        return 1
+                        return 2
                     fi
                 fi
                 if [ -z "$line" ]; then
                     line="$(printf '%s\n' "$rules" | grep -F "$p dport $port " | grep -F 'jump accept_to_tailscale' || true)"
                 fi
-                [ -n "$line" ] || return 1
-                [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || return 1
-                [ -n "$(members "$line")" ] || return 1
+                [ -n "$line" ] || return 2
+                [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || return 2
+                [ -n "$(members "$line")" ] || return 2
                 [ "$(members "$line")" = "$expected_home" ] || return 2
                 expected_count=$((expected_count + 1))
             done
@@ -676,7 +676,7 @@ EOF
         return 0
     else
         [ "$?" -eq 2 ] || return 1
-        if [ -e "$PENDING.retried" ] && [ "$MODE" != "--rpc-locked" ]; then return 1; fi
+        if [ -e "$PENDING.retried" ] && [ "$MODE" != "--rpc-locked" ] && [ "$MODE" != "--all" ]; then return 1; fi
         : > "$PENDING.retried"
     fi
     if [ -x "$INIT_DIR/firewall" ]; then

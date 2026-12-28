@@ -352,6 +352,29 @@ F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
 ! grep -Fq 'firewall.ts_mac_demo_extra' "$STATE/active.uci.kv"
 grep -Fqx 'firewall.ts_mac_manual_keep=rule' "$STATE/uci.kv"
 F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
+# Port change + failed firewall reload must self-heal on next --all convergence
+cat > "$TMP/tailscale-services.json" <<'EOF'
+{
+  "services": [
+    {
+      "id": "demo_wiki",
+      "name": "Allow-TS-Demo-Wiki",
+      "dest_ip": "100.64.10.20",
+      "dest_port": "8744",
+      "proto": ["tcp"]
+    }
+  ]
+}
+EOF
+if MOCK_RELOAD_ERROR=1 F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all; then exit 1; fi
+grep -Fqx 'firewall.ts_mac_demo_wiki.dest_port=8744' "$STATE/uci.kv"
+grep -Fqx 'firewall.ts_mac_demo_wiki.dest_port=8743' "$STATE/active.uci.kv"
+if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
+: > "$STATE/actions.log"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+grep -Fqx 'init:firewall:reload' "$STATE/actions.log"
+grep -Fqx 'firewall.ts_mac_demo_wiki.dest_port=8744' "$STATE/active.uci.kv"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
 # Empty services array prunes remaining managed rule while keeping manual rule
 printf '{"services":[]}\n' > "$TMP/tailscale-services.json"
 if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
