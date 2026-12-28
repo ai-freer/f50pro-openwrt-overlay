@@ -43,6 +43,8 @@ firewall.ts_mac_service_web.src_mac=$USB_MAC
 firewall.ts_mac_service_dns=rule
 firewall.ts_mac_service_dns.src_mac=$USB_MAC
 dhcp.mac_usb_ncm.mac=$USB_MAC
+dhcp.@dnsmasq[0]=dnsmasq
+dhcp.@dnsmasq[0].rebind_domain=arpa
 openclash.config.lan_ac_mode=0
 openclash.config.lan_ac_black_macs=$EMPTY_MAC
 EOF
@@ -50,6 +52,7 @@ EOF
 : > "$STATE/openclash.conf"
 : > "$STATE/actions.log"
 : > "$STATE/nft.rules"
+: > "$STATE/dnsmasq.conf"
 
 cat > "$MOCK_BIN/uci" <<'EOF'
 #!/bin/sh
@@ -60,6 +63,14 @@ case "$cmd" in
     get)
         key="${1:-}"
         awk -F= -v k="$key" '$1==k {print $2; found=1; exit} END{exit (found?0:1)}' "$kv"
+        ;;
+    show)
+        prefix="${1:-}"
+        if [ -n "$prefix" ]; then
+            grep -E "^${prefix}\." "$kv" || true
+        else
+            cat "$kv"
+        fi
         ;;
     set)
         pair="${1:-}"
@@ -124,8 +135,22 @@ elif [ "$2" = table ] || [ "$3" = bridge ]; then
     cat "$MOCK_STATE/nft.rules"
 elif [ "$2" = chain ]; then
     [ "${MOCK_CHAIN_ERROR:-0}" = 0 ] || exit 1
+    active_macs="$(cat "$MOCK_STATE/active")"
     for rule in 'tcp dport 8000' 'tcp dport 53' 'udp dport 53'; do
-        echo "$rule ether saddr { $(cat "$MOCK_STATE/active") } jump accept_to_tailscale"
+        echo "$rule ether saddr { $active_macs } jump accept_to_tailscale"
+    done
+    # Also emit dynamic ts_mac_* rules from mock uci.kv when dest_port is set
+    for sec in $(sed -n 's/^firewall\.\(ts_mac_[A-Za-z0-9_]*\)=rule$/\1/p' "$MOCK_STATE/uci.kv" | sort -u); do
+        case "$sec" in ts_mac_service_web|ts_mac_service_dns) continue ;; esac
+        dport="$(awk -F= -v k="firewall.${sec}.dest_port" '$1==k {print $2; exit}' "$MOCK_STATE/uci.kv")"
+        dproto="$(awk -F= -v k="firewall.${sec}.proto" '$1==k {print $2; exit}' "$MOCK_STATE/uci.kv")"
+        [ -n "$dport" ] || continue
+        [ -n "$dproto" ] || dproto="tcp"
+        for p in $dproto; do
+            for port in $dport; do
+                echo "$p dport $port ether saddr { $active_macs } jump accept_to_tailscale"
+            done
+        done
     done
 fi
 exit 0
@@ -147,7 +172,7 @@ chmod 755 "$MOCK_BIN/logger"
 printf '%s\n' '#!/bin/sh' 'exit 0' > "$MOCK_BIN/flock"
 chmod 755 "$MOCK_BIN/flock"
 
-for svc in log uhttpd firewall openclash; do
+for svc in log uhttpd firewall openclash dnsmasq; do
     cat > "$INIT_DIR/$svc" <<EOF
 #!/bin/sh
 echo "init:$svc:\${1:-}" >> "\$MOCK_STATE/actions.log"
@@ -178,6 +203,9 @@ export F50PRO_DEVICES_FILE="$TMP/devices.json"
 export F50PRO_INIT_DIR="$INIT_DIR"
 export F50PRO_OC_CONFIG="$STATE/openclash.conf"
 export F50PRO_GADGET_DIR="$GADGET_DIR"
+export F50PRO_DNSMASQ_CONF="$STATE/dnsmasq.conf"
+export F50PRO_TS_SERVICES_FILE="$TMP/tailscale-services.json"
+export F50PRO_MAGIC_DNS_SUFFIX=""
 
 # Test 1: --all converges logd 1024, redirect_https=1, tailscale input=REJECT, and trusted whitelist
 sh "$SCRIPT" --all
@@ -245,4 +273,46 @@ export F50PRO_OC_CONFIG="$STATE/not-installed"
 sh "$SCRIPT" --devices-only
 sh "$SCRIPT" --verify
 echo "PASS case 7: no optional service or proxy"
-echo "ALL SECURITY HARDENING TESTS PASSED (7/7)"
+
+# Test 8: dynamic MagicDNS forwarding + rebind_domain + tailscale-services.json convergence
+cat > "$TMP/devices.json" <<EOF
+{
+  "$OWNER_MAC": { "name": "MyDevice", "owner": "me" }
+}
+EOF
+cat > "$TMP/tailscale-services.json" <<'EOF'
+{
+  "services": [
+    {
+      "id": "demo_wiki",
+      "name": "Allow-TS-Demo-Wiki",
+      "dest_ip": "100.64.10.20",
+      "dest_port": "8743",
+      "proto": ["tcp"]
+    }
+  ]
+}
+EOF
+: > "$STATE/actions.log"
+cat > "$INIT_DIR/firewall" <<'EOF'
+#!/bin/sh
+echo "init:firewall:$1" >> "$MOCK_STATE/actions.log"
+[ "${MOCK_RELOAD_ERROR:-0}" = 0 ] || exit 1
+uci -q get firewall.ts_mac_demo_wiki.src_mac > "$MOCK_STATE/active"
+EOF
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+grep -Fqx 'server=/example-net.invalid/100.100.100.100@tailscale0' "$STATE/dnsmasq.conf"
+grep -Fqx 'dhcp.@dnsmasq[0].rebind_domain=arpa example-net.invalid' "$STATE/uci.kv"
+grep -Fqx 'init:dnsmasq:reload' "$STATE/actions.log"
+grep -Fqx 'firewall.ts_mac_demo_wiki=rule' "$STATE/uci.kv"
+grep -Fqx 'firewall.ts_mac_demo_wiki.dest_ip=100.64.10.20' "$STATE/uci.kv"
+grep -Fqx 'firewall.ts_mac_demo_wiki.dest_port=8743' "$STATE/uci.kv"
+grep -Fqx "firewall.ts_mac_demo_wiki.src_mac=$GADGET_MAC $USB_MAC $BRIDGE_MAC $OWNER_MAC" "$STATE/uci.kv"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
+# Verify idempotency: second run does not duplicate server line or rebind domain
+: > "$STATE/actions.log"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+[ "$(grep -Fc 'server=/example-net.invalid/100.100.100.100@tailscale0' "$STATE/dnsmasq.conf")" -eq 1 ]
+! grep -Fq 'init:dnsmasq:' "$STATE/actions.log"
+echo "PASS case 8: dynamic MagicDNS, rebind_domain, and tailscale-services.json converged idempotently"
+echo "ALL SECURITY HARDENING TESTS PASSED (8/8)"
