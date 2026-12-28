@@ -258,7 +258,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "53dc734ba31045ebcc7128fca4f279be76afbca3f0f19a5a52e3aa733bf0f2bd"
+      "sha256": "6360d7e22c67d2abf3eb15d6acaf56e8de5594e92e78b596ee48fa7e58135471"
     },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-wifi-profiles": {
       "scope": "project additions",
@@ -632,7 +632,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "c4843cab657bf0a8540b0bcdd50e9a52416d4a8829cbbda73573b13c238ad0e7"
+      "sha256": "298005d5798046148c5cd9172f41d3f539ffab0ddf7bba8a05f9d2cf3b7e78c2"
     },
     "firmware/tests/test-simple-ui.js": {
       "scope": "offline tests or synthetic data",

@@ -80,7 +80,7 @@ case "$cmd" in
         ;;
     delete)
         key="${1:-}"
-        awk -F= -v k="$key" '$1!=k' "$kv" > "$kv.tmp" && mv "$kv.tmp" "$kv"
+        awk -F= -v k="$key" '$1!=k && substr($1,1,length(k)+1)!=(k ".")' "$kv" > "$kv.tmp" && mv "$kv.tmp" "$kv"
         ;;
     add_list)
         pair="${1:-}"
@@ -136,15 +136,17 @@ elif [ "$2" = table ] || [ "$3" = bridge ]; then
 elif [ "$2" = chain ]; then
     [ "${MOCK_CHAIN_ERROR:-0}" = 0 ] || exit 1
     active_macs="$(cat "$MOCK_STATE/active")"
-    for rule in 'tcp dport 8000' 'tcp dport 53' 'udp dport 53'; do
-        echo "$rule ether saddr { $active_macs } jump accept_to_tailscale"
-    done
-    # Also emit dynamic ts_mac_* rules from mock uci.kv when dest_port is set
-    for sec in $(sed -n 's/^firewall\.\(ts_mac_[A-Za-z0-9_]*\)=rule$/\1/p' "$MOCK_STATE/uci.kv" | sort -u); do
-        case "$sec" in ts_mac_service_web|ts_mac_service_dns) continue ;; esac
-        dport="$(awk -F= -v k="firewall.${sec}.dest_port" '$1==k {print $2; exit}' "$MOCK_STATE/uci.kv")"
-        dproto="$(awk -F= -v k="firewall.${sec}.proto" '$1==k {print $2; exit}' "$MOCK_STATE/uci.kv")"
-        [ -n "$dport" ] || continue
+    active_kv="$MOCK_STATE/active.uci.kv"
+    [ -f "$active_kv" ] || active_kv="$MOCK_STATE/uci.kv"
+    for sec in $(sed -n 's/^firewall\.\(ts_mac_[A-Za-z0-9_]*\)=rule$/\1/p' "$active_kv" | sort -u); do
+        dport="$(awk -F= -v k="firewall.${sec}.dest_port" '$1==k {print $2; exit}' "$active_kv")"
+        dproto="$(awk -F= -v k="firewall.${sec}.proto" '$1==k {print $2; exit}' "$active_kv")"
+        if [ -z "$dport" ]; then
+            case "$sec" in
+                *_dns) dport="53"; [ -n "$dproto" ] || dproto="tcp udp" ;;
+                *) continue ;;
+            esac
+        fi
         [ -n "$dproto" ] || dproto="tcp"
         for p in $dproto; do
             for port in $dport; do
@@ -185,6 +187,7 @@ cat > "$INIT_DIR/firewall" <<'EOF'
 #!/bin/sh
 echo "init:firewall:$1" >> "$MOCK_STATE/actions.log"
 [ "${MOCK_RELOAD_ERROR:-0}" = 0 ] || exit 1
+cp "$MOCK_STATE/uci.kv" "$MOCK_STATE/active.uci.kv"
 uci -q get firewall.ts_mac_service_web.src_mac > "$MOCK_STATE/active"
 EOF
 
@@ -289,6 +292,13 @@ cat > "$TMP/tailscale-services.json" <<'EOF'
       "dest_ip": "100.64.10.20",
       "dest_port": "8743",
       "proto": ["tcp"]
+    },
+    {
+      "id": "demo_extra",
+      "name": "Allow-TS-Demo-Extra",
+      "dest_ip": "100.64.10.21",
+      "dest_port": "9443",
+      "proto": ["tcp"]
     }
   ]
 }
@@ -298,21 +308,60 @@ cat > "$INIT_DIR/firewall" <<'EOF'
 #!/bin/sh
 echo "init:firewall:$1" >> "$MOCK_STATE/actions.log"
 [ "${MOCK_RELOAD_ERROR:-0}" = 0 ] || exit 1
-uci -q get firewall.ts_mac_demo_wiki.src_mac > "$MOCK_STATE/active"
+cp "$MOCK_STATE/uci.kv" "$MOCK_STATE/active.uci.kv"
+awk -F= '/^firewall\.ts_mac_[A-Za-z0-9_]+\.src_mac=/ {print $2; exit}' "$MOCK_STATE/uci.kv" > "$MOCK_STATE/active"
 EOF
 F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
 grep -Fqx 'server=/example-net.invalid/100.100.100.100@tailscale0' "$STATE/dnsmasq.conf"
 grep -Fqx 'dhcp.@dnsmasq[0].rebind_domain=arpa example-net.invalid' "$STATE/uci.kv"
 grep -Fqx 'init:dnsmasq:reload' "$STATE/actions.log"
 grep -Fqx 'firewall.ts_mac_demo_wiki=rule' "$STATE/uci.kv"
+grep -Fqx 'firewall.ts_mac_demo_wiki.f50app_managed=1' "$STATE/uci.kv"
 grep -Fqx 'firewall.ts_mac_demo_wiki.dest_ip=100.64.10.20' "$STATE/uci.kv"
 grep -Fqx 'firewall.ts_mac_demo_wiki.dest_port=8743' "$STATE/uci.kv"
 grep -Fqx "firewall.ts_mac_demo_wiki.src_mac=$GADGET_MAC $USB_MAC $BRIDGE_MAC $OWNER_MAC" "$STATE/uci.kv"
+grep -Fqx 'firewall.ts_mac_demo_extra.f50app_managed=1' "$STATE/uci.kv"
 F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
 # Verify idempotency: second run does not duplicate server line or rebind domain
 : > "$STATE/actions.log"
 F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
 [ "$(grep -Fc 'server=/example-net.invalid/100.100.100.100@tailscale0' "$STATE/dnsmasq.conf")" -eq 1 ]
 ! grep -Fq 'init:dnsmasq:' "$STATE/actions.log"
-echo "PASS case 8: dynamic MagicDNS, rebind_domain, and tailscale-services.json converged idempotently"
+# Add an unmanaged manual rule and ensure revocation leaves it untouched
+uci set firewall.ts_mac_manual_keep=rule
+uci set firewall.ts_mac_manual_keep.dest_port=7443
+uci set firewall.ts_mac_manual_keep.proto=tcp
+uci set "firewall.ts_mac_manual_keep.src_mac=$GADGET_MAC $USB_MAC $BRIDGE_MAC $OWNER_MAC"
+# Revoke demo_extra: --verify must fail until --all prunes it and reloads firewall
+cat > "$TMP/tailscale-services.json" <<'EOF'
+{
+  "services": [
+    {
+      "id": "demo_wiki",
+      "name": "Allow-TS-Demo-Wiki",
+      "dest_ip": "100.64.10.20",
+      "dest_port": "8743",
+      "proto": ["tcp"]
+    }
+  ]
+}
+EOF
+if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+! grep -Fq 'firewall.ts_mac_demo_extra' "$STATE/uci.kv"
+! grep -Fq 'firewall.ts_mac_demo_extra' "$STATE/active.uci.kv"
+grep -Fqx 'firewall.ts_mac_manual_keep=rule' "$STATE/uci.kv"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
+# Empty services array prunes remaining managed rule while keeping manual rule
+printf '{"services":[]}\n' > "$TMP/tailscale-services.json"
+if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+! grep -Fq 'firewall.ts_mac_demo_wiki' "$STATE/uci.kv"
+grep -Fqx 'firewall.ts_mac_manual_keep=rule' "$STATE/uci.kv"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
+# Corrupt JSON fails closed on both --all and --verify
+printf '{broken\n' > "$TMP/tailscale-services.json"
+if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all; then exit 1; fi
+if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
+echo "PASS case 8: MagicDNS, managed service revocation, manual rule preservation, and corrupt JSON fail-closed"
 echo "ALL SECURITY HARDENING TESTS PASSED (8/8)"

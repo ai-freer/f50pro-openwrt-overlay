@@ -23,6 +23,7 @@ PENDING="$STATE_DIR/f50pro-security.pending"
 # Reserved placeholder for an empty allow list: only the local bit is set.
 SENTINEL_MAC="$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 2 0 0 0 0 0)"
 BROADCAST_MAC="$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 255 255 255 255 255 255)"
+TS_SVC_CHANGED=0
 
 log_msg() {
     logger -t f50pro-security "$1" 2>/dev/null || true
@@ -109,13 +110,16 @@ sync_tailscale_dns() {
 }
 
 parse_ts_services() {
-    [ -r "$TS_SERVICES_FILE" ] || return 0
+    [ -e "$TS_SERVICES_FILE" ] || return 0
+    [ -r "$TS_SERVICES_FILE" ] || return 1
     if command -v ucode >/dev/null 2>&1; then
         ucode -e '
 import * as fs from "fs";
+let raw = fs.readfile(ARGV[0]);
+if (raw == null) exit(1);
 let d = null;
-try { d = json(fs.readfile(ARGV[0]) || "null"); } catch (e) { d = null; }
-if (type(d) != "object" || type(d.services) != "array") exit(0);
+try { d = json(raw); } catch (e) { exit(1); }
+if (type(d) != "object" || type(d.services) != "array") exit(1);
 function valid_ipv4(ip) {
     if (type(ip) != "string") return false;
     if (!match(ip, /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/)) return false;
@@ -127,67 +131,81 @@ function valid_ipv4(ip) {
     return true;
 }
 for (let s in d.services) {
-    if (type(s) != "object") continue;
+    if (type(s) != "object") exit(1);
     let id = lc(trim("" + (s.id || "")));
-    if (!match(id, /^[a-z0-9_]+$/)) continue;
+    if (!match(id, /^[a-z0-9_]+$/)) exit(1);
     let ip = trim("" + (s.dest_ip || ""));
-    if (!valid_ipv4(ip)) continue;
+    if (!valid_ipv4(ip)) exit(1);
     let port = replace(trim("" + (s.dest_port || "")), /[,\s]+/g, " ");
-    if (!match(port, /^[0-9]+( [0-9]+)*$/)) continue;
-    let raw_proto = s.proto || "tcp";
+    if (!match(port, /^[0-9]+( [0-9]+)*$/)) exit(1);
+    for (let pt in split(port, " ")) {
+        let pn = +pt;
+        if (pn < 1 || pn > 65535) exit(1);
+    }
+    let raw_proto = (s.proto == null) ? "tcp" : s.proto;
     let plist = (type(raw_proto) == "array") ? raw_proto : split(trim("" + raw_proto), /[,\s]+/);
     let protos = [];
     for (let p in plist) {
         let lp = lc(trim("" + p));
         if (lp == "tcp" || lp == "udp") push(protos, lp);
+        else exit(1);
     }
-    if (!length(protos)) continue;
+    if (!length(protos)) exit(1);
     let name = trim(replace("" + (s.name || ("Allow-TS-" + id)), /[|\r\n]+/g, " "));
     print(id + "|" + name + "|" + ip + "|" + port + "|" + join(" ", protos) + "\n");
 }
-' "$TS_SERVICES_FILE" 2>/dev/null || true
+' "$TS_SERVICES_FILE" 2>/dev/null
     elif command -v python3 >/dev/null 2>&1; then
         python3 -c '
 import ipaddress, json, re, sys
 try:
-    d = json.load(open(sys.argv[1]))
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        d = json.load(fh)
 except Exception:
-    raise SystemExit(0)
-svcs = d.get("services") if isinstance(d, dict) else None
-if not isinstance(svcs, list):
-    raise SystemExit(0)
-for s in svcs:
+    raise SystemExit(1)
+if not isinstance(d, dict) or not isinstance(d.get("services"), list):
+    raise SystemExit(1)
+for s in d["services"]:
     if not isinstance(s, dict):
-        continue
+        raise SystemExit(1)
     sid = str(s.get("id", "")).strip().lower()
     if not re.match(r"^[a-z0-9_]+$", sid):
-        continue
+        raise SystemExit(1)
     ip = str(s.get("dest_ip", "")).strip()
     try:
         ipaddress.IPv4Address(ip)
     except Exception:
-        continue
+        raise SystemExit(1)
     port = re.sub(r"[,\s]+", " ", str(s.get("dest_port", "")).strip())
     if not re.match(r"^[0-9]+( [0-9]+)*$", port):
-        continue
-    raw_proto = s.get("proto", "tcp")
+        raise SystemExit(1)
+    if any(int(pt) < 1 or int(pt) > 65535 for pt in port.split(" ")):
+        raise SystemExit(1)
+    raw_proto = "tcp" if s.get("proto") is None else s.get("proto")
     plist = raw_proto if isinstance(raw_proto, list) else re.split(r"[,\s]+", str(raw_proto).strip())
-    protos = [str(p).strip().lower() for p in plist if str(p).strip().lower() in ("tcp", "udp")]
+    protos = []
+    for p in plist:
+        lp = str(p).strip().lower()
+        if lp not in ("tcp", "udp"):
+            raise SystemExit(1)
+        protos.append(lp)
     if not protos:
-        continue
+        raise SystemExit(1)
     name = re.sub(r"[|\r\n]+", " ", str(s.get("name") or f"Allow-TS-{sid}")).strip()
     pstr = " ".join(protos)
     print(f"{sid}|{name}|{ip}|{port}|{pstr}")
-' "$TS_SERVICES_FILE" 2>/dev/null || true
+' "$TS_SERVICES_FILE" 2>/dev/null
+    else
+        return 1
     fi
 }
 
 sync_tailscale_services() {
     command -v uci >/dev/null 2>&1 || return 0
-    [ -r "$TS_SERVICES_FILE" ] || return 0
+    [ -e "$TS_SERVICES_FILE" ] || return 0
     ts_svc_changed=0
-    ts_svc_lines="$(parse_ts_services || true)"
-    [ -n "$ts_svc_lines" ] || return 0
+    ts_svc_lines="$(parse_ts_services)" || return 1
+    want_secs=" "
     old_ifs="$IFS"
     IFS='
 '
@@ -202,6 +220,7 @@ sync_tailscale_services() {
         sport="$4"
         sproto="$5"
         sec="ts_mac_${sid}"
+        want_secs="${want_secs}${sec} "
         cur_sec="$(uci -q get "firewall.${sec}" || true)"
         cur_name="$(uci -q get "firewall.${sec}.name" || true)"
         cur_src="$(uci -q get "firewall.${sec}.src" || true)"
@@ -210,12 +229,13 @@ sync_tailscale_services() {
         cur_port="$({ uci -q get "firewall.${sec}.dest_port" || true; } | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
         cur_proto="$({ uci -q get "firewall.${sec}.proto" || true; } | tr '\t\n ' '   ' | xargs 2>/dev/null || true)"
         cur_target="$(uci -q get "firewall.${sec}.target" || true)"
+        cur_managed="$(uci -q get "firewall.${sec}.f50app_managed" || true)"
         want_port="$(printf '%s' "$sport" | xargs 2>/dev/null || true)"
         want_proto="$(printf '%s' "$sproto" | xargs 2>/dev/null || true)"
         if [ "$cur_sec" != "rule" ] || [ "$cur_name" != "$sname" ] || [ "$cur_src" != "lan" ] || \
            [ "$cur_dest" != "tailscale" ] || [ "$cur_ip" != "$sip" ] || \
            [ "$cur_port" != "$want_port" ] || [ "$cur_proto" != "$want_proto" ] || \
-           [ "$cur_target" != "ACCEPT" ]; then
+           [ "$cur_target" != "ACCEPT" ] || [ "$cur_managed" != "1" ]; then
             uci set "firewall.${sec}=rule"
             uci set "firewall.${sec}.name=$sname"
             uci set "firewall.${sec}.src=lan"
@@ -227,14 +247,65 @@ sync_tailscale_services() {
                 uci add_list "firewall.${sec}.proto=$p"
             done
             uci set "firewall.${sec}.target=ACCEPT"
+            uci set "firewall.${sec}.f50app_managed=1"
             ts_svc_changed=1
             log_msg "converged Tailscale firewall rule firewall.${sec} (${sip}:${want_port} ${want_proto})"
         fi
     done
     IFS="$old_ifs"
+    # Prune revoked managed rules only; leave manually created rules untouched.
+    for existing_sec in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\(ts_mac_[A-Za-z0-9_]*\)=rule$/\1/p' | sort -u || true); do
+        [ "$(uci -q get "firewall.${existing_sec}.f50app_managed" || true)" = "1" ] || continue
+        case "$want_secs" in
+            *" $existing_sec "*) continue ;;
+        esac
+        uci -q delete "firewall.${existing_sec}" || true
+        ts_svc_changed=1
+        log_msg "removed revoked managed Tailscale firewall rule firewall.${existing_sec}"
+    done
     if [ "$ts_svc_changed" = "1" ]; then
         uci commit firewall
+        TS_SVC_CHANGED=1
     fi
+}
+
+verify_tailscale_services() {
+    command -v uci >/dev/null 2>&1 || return 0
+    [ -e "$TS_SERVICES_FILE" ] || return 0
+    ts_svc_lines="$(parse_ts_services)" || return 1
+    want_secs=" "
+    old_ifs="$IFS"
+    IFS='
+'
+    for line in $ts_svc_lines; do
+        [ -n "$line" ] || continue
+        IFS='|'
+        set -- $line
+        IFS="$old_ifs"
+        sid="$1"
+        sip="$3"
+        sport="$4"
+        sproto="$5"
+        sec="ts_mac_${sid}"
+        want_secs="${want_secs}${sec} "
+        [ "$(uci -q get "firewall.${sec}" || true)" = "rule" ] || return 1
+        [ "$(uci -q get "firewall.${sec}.src" || true)" = "lan" ] || return 1
+        [ "$(uci -q get "firewall.${sec}.dest" || true)" = "tailscale" ] || return 1
+        [ "$(uci -q get "firewall.${sec}.dest_ip" || true)" = "$sip" ] || return 1
+        [ "$({ uci -q get "firewall.${sec}.dest_port" || true; } | tr '\t\n ' '   ' | xargs 2>/dev/null || true)" = "$(printf '%s' "$sport" | xargs 2>/dev/null || true)" ] || return 1
+        [ "$({ uci -q get "firewall.${sec}.proto" || true; } | tr '\t\n ' '   ' | xargs 2>/dev/null || true)" = "$(printf '%s' "$sproto" | xargs 2>/dev/null || true)" ] || return 1
+        [ "$(uci -q get "firewall.${sec}.target" || true)" = "ACCEPT" ] || return 1
+        [ "$(uci -q get "firewall.${sec}.f50app_managed" || true)" = "1" ] || return 1
+    done
+    IFS="$old_ifs"
+    for existing_sec in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\(ts_mac_[A-Za-z0-9_]*\)=rule$/\1/p' | sort -u || true); do
+        [ "$(uci -q get "firewall.${existing_sec}.f50app_managed" || true)" = "1" ] || continue
+        case "$want_secs" in
+            *" $existing_sec "*) continue ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
 }
 
 list_ts_mac_rules() {
@@ -401,8 +472,13 @@ members() {
 verify_home() {
     expected_home="$(members "$real_trusted_macs")"
     ts_rules="$(list_ts_mac_rules)"
-    [ -n "$ts_rules" ] || return 0
     rules="$(nft -n list chain inet fw4 forward_lan)" || return 1
+    actual_count="$(printf '%s\n' "$rules" | grep -Fc 'jump accept_to_tailscale' || true)"
+    if [ -z "$ts_rules" ]; then
+        [ "$actual_count" -eq 0 ] || return 2
+        return 0
+    fi
+    expected_count=0
     for sec in $ts_rules; do
         dest_ip="$(uci -q get "firewall.${sec}.dest_ip" || true)"
         dest_ports="$(uci -q get "firewall.${sec}.dest_port" || true)"
@@ -435,9 +511,11 @@ verify_home() {
                 [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || return 1
                 [ -n "$(members "$line")" ] || return 1
                 [ "$(members "$line")" = "$expected_home" ] || return 2
+                expected_count=$((expected_count + 1))
             done
         done
     done
+    [ "$actual_count" -eq "$expected_count" ] || return 2
 }
 
 verify_policy() {
@@ -462,6 +540,7 @@ verify_policy() {
             return 1
         fi
     fi
+    verify_tailscale_services || return 1
     for sec in $(list_ts_mac_rules); do
         actual="$(uci -q get firewall.$sec.src_mac)" || return 1
         [ "$(members "$actual")" = "$(members "$real_trusted_macs")" ] || return 1
@@ -568,7 +647,7 @@ EOF
     fi
 
     # Sync optional Tailscale firewall MAC whitelist across all ts_mac_* rules
-    fw_changed=0
+    fw_changed="$TS_SVC_CHANGED"
     ts_rules="$(list_ts_mac_rules)"
     if command -v uci >/dev/null 2>&1 && [ -n "$real_trusted_macs" ] && [ -n "$ts_rules" ]; then
         want_ts_norm="$(printf '%s\n' "$real_trusted_macs" | xargs 2>/dev/null || true)"
