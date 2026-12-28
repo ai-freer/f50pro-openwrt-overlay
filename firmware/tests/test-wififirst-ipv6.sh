@@ -80,18 +80,23 @@ cat > "$MOCK_BIN/jsonfilter" <<'EOF'
 exec python3 -c '
 import json, re, sys
 expr = None
+infile = None
 args = sys.argv[1:]
 i = 0
 while i < len(args):
     if args[i] == "-e" and i + 1 < len(args):
         expr = args[i + 1]
         i += 2
+    elif args[i] == "-i" and i + 1 < len(args):
+        infile = args[i + 1]
+        i += 2
     else:
         i += 1
 if not expr:
     sys.exit(1)
 try:
-    data = json.loads(sys.stdin.read() or "null")
+    raw = open(infile, encoding="utf-8").read() if infile is not None else sys.stdin.read()
+    data = json.loads(raw or "null")
 except Exception:
     sys.exit(1)
 if not expr.startswith("@"):
@@ -614,4 +619,90 @@ ACTION=ifdown INTERFACE=wan F50PRO_KEY_DISPATCH="$DISPATCH_RES" sh "$HOTPLUG_SRC
 grep -q '^nameserver 198\.51\.100\.53$' "$RESOLV_DIR/resolv.conf.auto" || fail "case12: expected resolv.conf.auto restored from inactive.dns-server, got: $(cat "$RESOLV_DIR/resolv.conf.auto")"
 echo "PASS case 12: wifi_only peer ifdown (wan) restores resolv.conf.auto from wwan inactive.dns-server"
 
-echo "ALL WIFI_FIRST IPV6 TESTS PASSED (12/12)"
+# Case 13: cell_only defaults to exclusive_5g and disables saved wwan_sta cleanly while honoring explicit seamless override
+cat > "$STATE/uci.kv" <<'EOF'
+network.wan.disabled=0
+network.wan.auto=1
+network.wwan.disabled=0
+network.wwan.auto=1
+network.wwan.defaultroute=0
+network.wwan.peerdns=0
+wireless.radio0.disabled=0
+wireless.radio0.band=5g
+wireless.radio0.channel=auto
+wireless.radio0.htmode=HE80
+wireless.default_radio0.disabled=0
+wireless.wwan_sta.ssid=Office_Test
+wireless.wwan_sta.disabled=0
+wireless.wwan_sta.f50pro_band=5g
+EOF
+echo "cell_only" > "$F50PRO_MODE_FILE"
+export F50PRO_POLICY_FILE="$TMP/etc-f50pro-repeater-policy"
+rm -f "$F50PRO_POLICY_FILE"
+cat > "$MOCK_BIN/wifi" <<'EOF'
+#!/bin/sh
+echo "wifi $*" >> "$MOCK_STATE/wifi.calls"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/wifi"
+cat > "$MOCK_BIN/ifdown" <<'EOF'
+#!/bin/sh
+echo "ifdown $*" >> "$MOCK_STATE/ifdown.calls"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/ifdown"
+cat > "$MOCK_BIN/iw" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "dev" ] && [ "${2:-}" = "phy0-sta0" ] && [ "${3:-}" = "info" ]; then
+    exit 1
+fi
+if [ "${1:-}" = "dev" ] && [ "${2:-}" = "phy0-ap0" ] && [ "${3:-}" = "info" ]; then
+    printf 'Interface phy0-ap0\n\tssid TestAP\n\tchannel 149\n'
+    exit 0
+fi
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/iw"
+: > "$STATE/wifi.calls"
+: > "$STATE/ifdown.calls"
+"$DISPATCH" reconcile-wifi-profile
+grep -qx 'wireless.wwan_sta.disabled=1' "$STATE/uci.kv" || fail "case13: expected wwan_sta.disabled=1 in default exclusive_5g"
+grep -qx 'wireless.wwan_sta.ssid=Office_Test' "$STATE/uci.kv" || fail "case13: saved wwan_sta.ssid must be preserved"
+grep -qx 'network.wwan.auto=0' "$STATE/uci.kv" || fail "case13: expected network.wwan.auto=0"
+grep -qx 'ifdown wwan' "$STATE/ifdown.calls" || fail "case13: expected ifdown wwan"
+
+# Explicit seamless policy must leave wwan_sta.disabled untouched
+sed -i.bak 's/^wireless.wwan_sta.disabled=1$/wireless.wwan_sta.disabled=0/' "$STATE/uci.kv" && rm -f "$STATE/uci.kv.bak"
+echo "UPLINK_SWITCH_MODE=seamless" > "$F50PRO_POLICY_FILE"
+"$DISPATCH" reconcile-wifi-profile
+grep -qx 'wireless.wwan_sta.disabled=0' "$STATE/uci.kv" || fail "case13: explicit seamless policy must preserve wwan_sta.disabled=0"
+rm -f "$F50PRO_POLICY_FILE"
+echo "PASS case 13: cell_only defaults to exclusive_5g (disables STA, keeps SSID) and respects explicit seamless override"
+
+# Case 14: apply.sh repeater ap_missing_secs patch targets only the line before sta_ssid= and is idempotent
+REP_MOCK="$TMP/f50pro-wifi-repeater.sh"
+cat > "$REP_MOCK" <<'EOF'
+#!/bin/sh
+cmd_watchdog() {
+    local ap_missing_secs=0 sta_sec="wwan_sta" sta_ssid=""
+    if [ -z "$sta_sec" ]; then
+        ap_missing_secs=0
+    fi
+    ap_missing_secs=0
+    sta_ssid="$(uci -q get "wireless.$sta_sec.ssid")"
+    echo "$ap_missing_secs:$sta_ssid"
+}
+EOF
+PATCH_SNIPPET="$TMP/patch-repeater.sh"
+awk '/^REPEATER_SCRIPT="/,/^fi$/' "$APPLY_SRC" > "$PATCH_SNIPPET"
+F50PRO_REPEATER_SCRIPT="$REP_MOCK" sh "$PATCH_SNIPPET"
+sh -n "$REP_MOCK" || fail "case14: patched repeater script failed sh -n"
+[ "$(grep -c 'ap_missing_secs=0' "$REP_MOCK")" -eq 3 ] || fail "case14: expected local + case0 + guarded line"
+grep -q '^        ap_missing_secs=0$' "$REP_MOCK" || fail "case14: case0 reset must remain unchanged"
+grep -q '^    \[ "\$(cat /etc/f50pro-data-mode 2>/dev/null || true)" = "cell_only" \] || ap_missing_secs=0$' "$REP_MOCK" || fail "case14: expected cell_only guard before sta_ssid="
+cp "$REP_MOCK" "$REP_MOCK.once"
+F50PRO_REPEATER_SCRIPT="$REP_MOCK" sh "$PATCH_SNIPPET"
+cmp -s "$REP_MOCK.once" "$REP_MOCK" || fail "case14: repeater patch must be idempotent"
+echo "PASS case 14: apply.sh patches only the buggy ap_missing_secs reset line and is idempotent"
+
+echo "ALL WIFI_FIRST IPV6 TESTS PASSED (14/14)"

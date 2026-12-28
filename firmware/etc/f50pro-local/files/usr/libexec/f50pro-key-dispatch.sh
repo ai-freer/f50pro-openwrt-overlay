@@ -1863,8 +1863,48 @@ fs.rename(ARGV[10] + ".tmp", ARGV[10]);
 
 WIFI_RELOAD_PENDING=0
 
+_reload_cell_only_ap_clean() {
+    ubus -t 2 call mu300rates rates >/dev/null 2>&1 || true
+    wifi down >/dev/null 2>&1 9>&- || true
+    ubus call wpa_supplicant config_set '{"phy":"phy0","config":[]}' >/dev/null 2>&1 9>&- || true
+    if iw dev phy0-sta0 info >/dev/null 2>&1; then
+        ip link set phy0-sta0 down 2>/dev/null || true
+        iw dev phy0-sta0 del 2>/dev/null || true
+    fi
+    sleep 1
+    wifi up >/dev/null 2>&1 9>&- || true
+    local w=0
+    while [ "$w" -lt 8 ]; do
+        if iw dev phy0-ap0 info 2>/dev/null | grep -q 'channel [0-9]' && \
+           iw dev phy0-ap0 info 2>/dev/null | grep -q 'ssid '; then
+            [ -e /sys/class/net/br-lan/brif/phy0-ap0 ] || ip link set phy0-ap0 master br-lan 2>/dev/null || true
+            return 0
+        fi
+        w=$((w + 1))
+        sleep 1
+    done
+    if [ -x /usr/libexec/f50pro-wifi-repeater.sh ]; then
+        /usr/libexec/f50pro-wifi-repeater.sh fallback_ap cell_only_profile >/dev/null 2>&1 9>&- && return 0
+    fi
+    iw dev phy0-ap0 info >/dev/null 2>&1
+}
+
 _trigger_wifi_profile_reload() {
     local label="$1"
+    if [ "$label" = "cell_only" ] && [ -d /sys/class/ieee80211/phy0 ]; then
+        if [ "${F50PRO_ASYNC_WIFI_RELOAD:-0}" = "1" ]; then
+            WIFI_RELOAD_PENDING=1
+            setsid /bin/sh -c 'sleep 1; if /usr/libexec/f50pro-key-dispatch.sh reconcile-wifi-profile --force-reload >/dev/null 2>&1; then logger -t f50pro-keys "wifi-reload[cell_only]: async clean AP reload completed"; else logger -t f50pro-keys "wifi-reload[cell_only]: ERROR async clean AP reload failed"; fi' </dev/null >/dev/null 2>&1 9>&- &
+            return 0
+        fi
+        if ! _reload_cell_only_ap_clean; then
+            log_msg "wifi-profile[cell_only]: ERROR clean AP reload failed"
+            LAST_MODE_ERR_CODE="wifi_reload_failed"
+            LAST_MODE_ERR_MSG="无线配置重载失败，请检查无线状态后重试"
+            return 1
+        fi
+        return 0
+    fi
     if [ "${F50PRO_ASYNC_WIFI_RELOAD:-0}" = "1" ]; then
         WIFI_RELOAD_PENDING=1
         setsid /bin/sh -c 'sleep 1; if /usr/libexec/f50pro-wifi-repeater.sh trigger_reload >/dev/null 2>&1 || wifi reload >/dev/null 2>&1; then logger -t f50pro-keys "wifi-reload[$1]: async reload completed"; else logger -t f50pro-keys "wifi-reload[$1]: ERROR async reload failed"; fi' _ "$label" </dev/null >/dev/null 2>&1 9>&- &
@@ -1898,7 +1938,9 @@ apply_cell_wifi_profile() {
        [ "$cur_band" != "$CELL_WIFI_BAND" ] || [ "$cur_ht" != "$CELL_WIFI_HTMODE" ] || [ "$cur_ch" != "$CELL_WIFI_CHANNEL" ]; then
         need_reload=1
     fi
-    if iw dev phy0-sta0 info >/dev/null 2>&1 || ! iw dev phy0-ap0 info >/dev/null 2>&1; then
+    if iw dev phy0-sta0 info >/dev/null 2>&1 || \
+       ! iw dev phy0-ap0 info 2>/dev/null | grep -q 'channel [0-9]' || \
+       ! iw dev phy0-ap0 info 2>/dev/null | grep -q 'ssid '; then
         need_reload=1
     fi
 
@@ -1987,7 +2029,7 @@ read_switch_policy() {
     fi
     case "$sw_mode" in
         seamless|exclusive_5g) UPLINK_SWITCH_MODE="$sw_mode" ;;
-        *) UPLINK_SWITCH_MODE="seamless" ;;
+        *) UPLINK_SWITCH_MODE="exclusive_5g" ;;
     esac
     case "$sleep_sec" in
         -1|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9])
@@ -1996,8 +2038,12 @@ read_switch_policy() {
             else
                 OLD_LINK_SLEEP_SEC="$sleep_sec"
             fi
+            CELL_STA_SLEEP_SEC="$OLD_LINK_SLEEP_SEC"
             ;;
-        *) OLD_LINK_SLEEP_SEC="120" ;;
+        *)
+            OLD_LINK_SLEEP_SEC="120"
+            CELL_STA_SLEEP_SEC="0"
+            ;;
     esac
 }
 
@@ -2817,8 +2863,8 @@ apply_data_mode_internal() {
         iw dev phy0-sta0 set power_save on >/dev/null 2>&1 || true
         notify_vowifi_uplink_cutover
 
-        # Phase 3: Seamless keeps phy0-sta0 power-save standby (zero AP drop); exclusive_5g sleeps old Wi-Fi after grace
-        schedule_delayed_old_link_sleep cell_only "$gen" "$OLD_LINK_SLEEP_SEC" "$UPLINK_SWITCH_MODE"
+        # Phase 3: Seamless keeps phy0-sta0 power-save standby (zero AP drop); exclusive_5g disables STA immediately by default
+        schedule_delayed_old_link_sleep cell_only "$gen" "$CELL_STA_SLEEP_SEC" "$UPLINK_SWITCH_MODE"
         # Async post-dial QoS refresh once carrier AMBR settles (~8s); close FD 9 so child never holds flock!
         setsid /bin/sh -c 'sleep 8; /usr/libexec/f50pro-key-dispatch.sh refresh-qos' </dev/null >/dev/null 2>&1 9>&- &
         log_msg "data-mode: seamless cutover -> cell_only (dev=$wan_dev; Wi-Fi STA nft-blocked + power_save on, mode=$UPLINK_SWITCH_MODE)"
@@ -3830,6 +3876,27 @@ cmd_boot_check() {
     fi
 }
 
+cmd_reconcile_wifi_profile() {
+    read_switch_policy
+    local cur_mode
+    cur_mode="$(get_current_data_mode)"
+    if [ "$cur_mode" = "cell_only" ] && [ "$UPLINK_SWITCH_MODE" = "exclusive_5g" ]; then
+        local net_dirty=0
+        if [ "$(uci -q get network.wwan.auto || echo 0)" != "0" ]; then uci set network.wwan.auto='0'; net_dirty=1; fi
+        if [ "$(uci -q get network.wwan.defaultroute || echo 0)" != "0" ]; then uci set network.wwan.defaultroute='0'; net_dirty=1; fi
+        if [ "$(uci -q get network.wwan.peerdns || echo 0)" != "0" ]; then uci set network.wwan.peerdns='0'; net_dirty=1; fi
+        if [ "$net_dirty" = "1" ]; then
+            uci commit network >/dev/null 2>&1 || true
+            ifdown wwan >/dev/null 2>&1 9>&- || true
+        fi
+        if [ "${1:-}" = "--force-reload" ] && [ -d /sys/class/ieee80211/phy0 ]; then
+            _reload_cell_only_ap_clean || true
+        else
+            F50PRO_ASYNC_WIFI_RELOAD=0 apply_cell_wifi_profile || true
+        fi
+    fi
+}
+
 cmd_refresh_qos() {
     read_switch_policy
     if [ "$(get_current_data_mode)" != "cell_only" ] || [ "$UPLINK_SWITCH_MODE" != "exclusive_5g" ]; then
@@ -4297,6 +4364,14 @@ case "$cmd" in
     reconcile-dual-ipv6)
         reconcile_dual_uplink_ipv6 "${2:-}" "${3:-}"
         exit 0
+        ;;
+    reconcile-wifi-profile)
+        if ! acquire_lock_wait 8; then
+            exit 0
+        fi
+        trap 'release_lock' EXIT
+        trap 'release_lock; exit 143' INT TERM
+        cmd_reconcile_wifi_profile "${2:-}"
         ;;
     sleep-old-link)
         if ! acquire_lock_wait 5; then

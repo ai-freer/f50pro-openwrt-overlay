@@ -172,7 +172,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "3b04e88773696c3bac1fd66535a9fc69053f02f0c86ac49626981fcc9ef614e5"
+      "sha256": "f44e48aeadc5aab0db6be15646d1f54c37e9c39feb0ec1d15513d5178443009c"
     },
     "firmware/etc/f50pro-local/files/etc/hotplug.d/iface/97-f50pro-data-mode": {
       "scope": "modified image source",
@@ -323,12 +323,12 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "3e47fe65c536f97de385f87e47654d14904d475beebaaf5b40534dbf46e4c4a3",
+      "sha256": "3c9efee803e7b635c821ee910b40c95a6c8bd751d9c94c66b7090523a4b1a61e",
       "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
       "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
       "component": "keys-led",
       "component_version": "1.2.21-hardened",
-      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒、Tailscale 数据面自愈与冷启动模式文件/事务日志对账。",
+      "changes": "按键保护、SIM 检测、LED 动画、双栈及设备授权状态维护、混合模式蜂窝唤醒、Tailscale 数据面自愈、冷启动模式文件/事务日志对账，以及 cell_only 默认切 exclusive_5g 停用空闲中继 STA 并清理孤儿 phy0-sta0。",
       "ordered_equal_lines": 3839,
       "addon_path": "/addons/packs/keys-led/files/usr/libexec/f50pro-key-dispatch.sh"
     },
@@ -646,7 +646,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "5706f32f86f801b5aa8c1a9d4736d6389cdf5282c4ae85f2e4fa7dcdb594ccfa"
+      "sha256": "ea8a466e72ef64b9b552131afb2e7fbcce9d0dbd5dafdac76649a4bea96f97a2"
     },
     "firmware/tests/ucode-sim.js": {
       "scope": "offline tests or synthetic data",

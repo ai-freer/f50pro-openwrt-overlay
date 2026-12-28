@@ -161,6 +161,35 @@ if [ -f /etc/rc.local ]; then
     fi
 fi
 
+REPEATER_SCRIPT="${F50PRO_REPEATER_SCRIPT:-/usr/libexec/f50pro-wifi-repeater.sh}"
+if [ -f "$REPEATER_SCRIPT" ] && grep -q '^[[:space:]]*ap_missing_secs=0[[:space:]]*$' "$REPEATER_SCRIPT" 2>/dev/null; then
+    awk '
+        /^[[:space:]]*ap_missing_secs=0[[:space:]]*$/ {
+            hold = $0
+            if ((getline nxt) > 0) {
+                if (nxt ~ /^[[:space:]]*sta_ssid="\$\(uci -q get "wireless\.\$sta_sec\.ssid"\)"/) {
+                    sub(/ap_missing_secs=0/, "[ \"$(cat /etc/f50pro-data-mode 2>/dev/null || true)\" = \"cell_only\" ] || ap_missing_secs=0", hold)
+                }
+                print hold
+                print nxt
+                next
+            }
+            print hold
+            next
+        }
+        { print }
+    ' "$REPEATER_SCRIPT" > "${REPEATER_SCRIPT}.tmp.$$"
+    if ! cmp -s "$REPEATER_SCRIPT" "${REPEATER_SCRIPT}.tmp.$$" && sh -n "${REPEATER_SCRIPT}.tmp.$$" 2>/dev/null; then
+        chmod 755 "${REPEATER_SCRIPT}.tmp.$$" && mv -f "${REPEATER_SCRIPT}.tmp.$$" "$REPEATER_SCRIPT"
+        logger -t f50pro-local "patched ap_missing_secs reset loop in $REPEATER_SCRIPT" || true
+        if [ "$REPEATER_SCRIPT" = "/usr/libexec/f50pro-wifi-repeater.sh" ] && [ -x /etc/init.d/f50pro-repeater ]; then
+            /etc/init.d/f50pro-repeater restart >/dev/null 2>&1 || true
+        fi
+    else
+        rm -f "${REPEATER_SCRIPT}.tmp.$$"
+    fi
+fi
+
 if [ -f /mnt/mu300-disk/addons/state/enabled.list ] && [ -n "$CUR_STAMP" ]; then
     printf '%s\n' "$CUR_STAMP" > "${STAMP_FILE}.tmp.$$" && mv -f "${STAMP_FILE}.tmp.$$" "$STAMP_FILE"
 fi
@@ -177,6 +206,7 @@ fi
 
 if [ -x /usr/libexec/f50pro-key-dispatch.sh ]; then
     /usr/libexec/f50pro-key-dispatch.sh reconcile-dual-ipv6 >/dev/null 2>&1 || true
+    /usr/libexec/f50pro-key-dispatch.sh reconcile-wifi-profile >/dev/null 2>&1 || true
 fi
 if [ -x /etc/init.d/tailscale ] && pidof tailscaled >/dev/null 2>&1; then
     ts_state="$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' 2>/dev/null || true)"
