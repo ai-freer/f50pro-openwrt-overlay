@@ -63,6 +63,7 @@ for rel in \
     opt/mu300/bin/f50pro-camera \
     opt/mu300/bin/f50pro-plan-rollover \
     opt/mu300/bin/f50pro-security-sync \
+    opt/mu300/bin/f50pro-wifi-profiles \
     etc/init.d/f50pro-cell-guard \
     etc/hotplug.d/iface/97-f50pro-data-mode \
     usr/libexec/f50pro-key-dispatch.sh \

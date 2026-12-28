@@ -7,6 +7,7 @@ const path = require('path');
 const { runUcode } = require('./ucode-sim');
 
 const ROOT = path.resolve(__dirname, '../..');
+const WIFI_PROFILES = path.join(ROOT, 'firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-wifi-profiles');
 const F50APP = path.join(ROOT, 'firmware/etc/f50pro-local/files/usr/libexec/rpcd/f50app');
 const NETCHECK = path.join(ROOT, 'firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-netcheck');
 const ACL_APP = path.join(ROOT, 'firmware/etc/f50pro-local/files/usr/share/rpcd/acl.d/f50app.json');
@@ -31,7 +32,7 @@ function makeEnv({
     readfile: (p) => (p in files ? files[p] : null),
     readlink: () => '1234',
     stat: (p) => p in files ? {} : null,
-    open: (p, mode) => ({ lock: op => !busyLock && op === 'xn' && /f50pro-(devices|security)\.lock$/.test(p), close: () => {} }),
+    open: (p, mode) => ({ lock: op => !busyLock && op === 'xn' && /f50pro-(devices|security|wifi-profiles)\.lock$/.test(p), close: () => {} }),
     mkdir: () => true,
     writefile: (p, d) => { files[p] = d; return d.length; },
     chmod: () => true,
@@ -303,11 +304,11 @@ function callApp(method, args, envOpts) {
   const appMethods = new Set([...appAcl.read.ubus.f50app, ...appAcl.write.ubus.f50app]);
   const expected = new Set(['summary', 'switch_status', 'switch_card', 'route_mode', 'service', 'netcheck', 'cameracheck']);
   assert.deepStrictEqual(appMethods, expected, 'f50app ACL must only allow 7 methods');
-  for (const forbidden of ['history', 'device_set', 'balance_query', 'balance_get']) {
+  for (const forbidden of ['history', 'device_set', 'balance_query', 'balance_get', 'wifi_profiles', 'wifi_profile_save', 'wifi_profile_use', 'wifi_profile_delete']) {
     assert(!appMethods.has(forbidden), `f50app ACL must not expose ${forbidden}`);
   }
   const webMethods = new Set([...webAcl.read.ubus.f50app, ...webAcl.write.ubus.f50app]);
-  for (const m of ['history', 'device_set', 'balance_query', 'balance_get', 'cameracheck']) {
+  for (const m of ['history', 'device_set', 'balance_query', 'balance_get', 'cameracheck', 'wifi_profiles', 'wifi_profile_save', 'wifi_profile_use', 'wifi_profile_delete']) {
     assert(webMethods.has(m), `web ACL must allow ${m}`);
   }
   console.log('S04 ACL least-privilege test passed');
@@ -388,6 +389,160 @@ function callApp(method, args, envOpts) {
   opts.files[file]=JSON.stringify({[mac]:{owner:'me'}});
   assert(callApp('device_set', rename, opts).ok);
   assert.strictEqual(JSON.parse(opts.files[file])[mac].owner, 'me');
+
+// 8. 32-slot saved Wi-Fi repeater profiles & select-best picker
+{
+  const files = {};
+  const uciStore = {
+    'wireless.wwan_sta.ssid': 'HomeNet',
+    'wireless.wwan_sta.encryption': 'psk2',
+    'wireless.wwan_sta.key': 'home-secret-1',
+    'wireless.wwan_sta.f50pro_band': '5g',
+    'wireless.wwan_sta.disabled': '1'
+  };
+  let repMode = 'cell_only';
+  let repConnected = false;
+  let repSsid = 'HomeNet';
+  let scanAir = [
+    { ssid: 'Cafe_5G', band: 5, channel: 149, signal: -65, encryption: { enabled: true, wpa: [2] } },
+    { ssid: 'Cafe_5G', band: 2, channel: 6, signal: -59, encryption: { enabled: true, wpa: [2] } },
+    { ssid: 'Unknown_AP', band: 5, channel: 36, signal: -50, encryption: { enabled: true, wpa: [2] } }
+  ];
+  const connectCalls = [];
+  const makeWifiEnv = () => {
+    const fsMock = {
+      readfile: (p) => (p in files ? files[p] : null),
+      readlink: () => '42',
+      stat: (p) => (p in files ? {} : null),
+      open: (p) => ({ lock: (op) => op === 'xn' && /f50pro-wifi-profiles\.lock$/.test(p), close: () => {} }),
+      mkdir: () => true,
+      writefile: (p, d) => { files[p] = d; return d.length; },
+      chmod: () => true,
+      rename: (a, b) => { files[b] = files[a]; delete files[a]; return true; },
+      unlink: (p) => { delete files[p]; return true; },
+      popen: () => ({ read: () => '', close: () => 0 })
+    };
+    const uciMock = {
+      cursor: () => ({
+        get: (cfg, sec, opt) => {
+          if (cfg === 'unisoc_modem' && opt === 'data_sim') return '1';
+          if (cfg === 'openclash' && opt === 'enable') return '0';
+          return uciStore[`${cfg}.${sec}.${opt}`] || '';
+        },
+        set: (cfg, sec, opt, val) => { if (val !== undefined) uciStore[`${cfg}.${sec}.${opt}`] = String(val); },
+        delete: (cfg, sec, opt) => { delete uciStore[`${cfg}.${sec}.${opt}`]; },
+        commit: () => true,
+        foreach: () => {}
+      })
+    };
+    const ubusMock = {
+      connect: () => ({
+        call: (obj, method, args) => {
+          if (obj === 'f50pro-repeater' && method === 'status') {
+            return { route_mode: repMode, default_route: { dev: 'sipa_eth8' }, sta: { connected: repConnected, ssid: repSsid }, keys: { sim_cache: { details: {} } } };
+          }
+          if (obj === 'f50pro-repeater' && method === 'scan') {
+            return { ok: 1, results: [{ ssid: 'Cafe_5G', band: '5g', channel: 149, signal: -65, encryption: 'psk2', enc_label: 'WPA2' }, { ssid: 'Unknown_AP', band: '5g', channel: 36, signal: -50, encryption: 'psk2', enc_label: 'WPA2' }] };
+          }
+          if (obj === 'f50pro-repeater' && method === 'connect') {
+            connectCalls.push(args);
+            return { ok: 1 };
+          }
+          if (obj === 'iwinfo' && method === 'scan') {
+            return { results: scanAir };
+          }
+          if (obj === 'mu300dash' && method === 'physical_sim_get') {
+            return { supported: true, ready: true, model: 'f50pro', board_id: 6, cards: [1, 2, 3, 4], logical_cards: [3, 1], active_card: 1, aliases: {} };
+          }
+          if (obj === 'mu300status' && method === 'status') {
+            return { info: { uptime: 100, wan: { up: true }, wifi: { up: true, clients: [] } }, cell: { reg: { stat: 1 } }, sig: { sig: {} } };
+          }
+          if (obj === 'unisoc.traffic' && method === 'get') return { status: { available: false } };
+          return null;
+        },
+        disconnect: () => {}
+      })
+    };
+    const coreMock = { day_key: () => '2026-12-28', config: (c) => c, status: () => ({}) };
+    return { fsMock, uciMock, ubusMock, coreMock };
+  };
+
+  // Auto-imports HomeNet from UCI and never leaks key in RPC output
+  const rList = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profiles'], stdin: JSON.stringify({ scan: true }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rList.ok, 1);
+  assert.strictEqual(rList.max, 32);
+  assert.strictEqual(rList.profiles.length, 1);
+  assert.strictEqual(rList.profiles[0].ssid, 'HomeNet');
+  assert.strictEqual(rList.profiles[0].has_key, true);
+  assert(!('key' in rList.profiles[0]), 'RPC must never expose plaintext key');
+  assert(rList.nearby.some(n => n.ssid === 'Cafe_5G'));
+
+  // Save Cafe_5G with note, then update note with empty key inheriting stored key
+  const rSave = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_save'], stdin: JSON.stringify({ ssid: 'Cafe_5G', key: 'cafe-pass-99', encryption: 'psk2', band: '5g', note: '常去咖啡馆', connect: false }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rSave.ok, 1);
+  assert.strictEqual(rSave.count, 2);
+  const rEdit = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_save'], stdin: JSON.stringify({ ssid: 'Cafe_5G', key: '', encryption: 'psk2', band: '5g', note: '咖啡馆二楼', pinned: true, connect: false }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rEdit.ok, 1);
+  const stored = JSON.parse(files['/etc/f50app/wifi-profiles.json']).profiles;
+  assert.strictEqual(stored.find(p => p.ssid === 'Cafe_5G').key, 'cafe-pass-99');
+  assert.strictEqual(stored.find(p => p.ssid === 'Cafe_5G').note, '咖啡馆二楼');
+  assert.strictEqual(stored.find(p => p.ssid === 'Cafe_5G').pinned, true);
+
+  // select-best chooses Cafe_5G on 5g (score -65+8+3=-54 beats 2g -59+3=-56)
+  const rPick = JSON.parse(runUcode(WIFI_PROFILES, { argv: ['select-best'], ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rPick.ok, 1);
+  assert.strictEqual(rPick.matched, true);
+  assert.strictEqual(rPick.ssid, 'Cafe_5G');
+  assert.strictEqual(rPick.band, '5g');
+  assert.strictEqual(uciStore['wireless.wwan_sta.ssid'], 'Cafe_5G');
+  assert.strictEqual(uciStore['wireless.wwan_sta.disabled'], '1', 'select-best must not mutate disabled flag');
+
+  // No matching AP on air keeps current staged SSID unchanged
+  scanAir = [{ ssid: 'OtherNet', band: 5, channel: 149, signal: -50, encryption: { enabled: true, wpa: [2] } }];
+  const rMiss = JSON.parse(runUcode(WIFI_PROFILES, { argv: ['select-best'], ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rMiss.matched, false);
+  assert.strictEqual(uciStore['wireless.wwan_sta.ssid'], 'Cafe_5G');
+
+  // wifi_profile_use connect:false stages HomeNet; connect:true calls f50pro-repeater.connect
+  const rStage = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_use'], stdin: JSON.stringify({ ssid: 'HomeNet', connect: false }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rStage.staged, true);
+  assert.strictEqual(uciStore['wireless.wwan_sta.ssid'], 'HomeNet');
+  const rConn = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_use'], stdin: JSON.stringify({ ssid: 'Cafe_5G', connect: true }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rConn.connected, true);
+  assert.strictEqual(connectCalls.length, 1);
+  assert.strictEqual(connectCalls[0].ssid, 'Cafe_5G');
+
+  // wifi_only connected guard blocks deleting active sole uplink
+  repMode = 'wifi_only'; repConnected = true; repSsid = 'HomeNet';
+  const rDenyDel = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_delete'], stdin: JSON.stringify({ ssid: 'HomeNet' }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rDenyDel.ok, 0);
+  assert.strictEqual(rDenyDel.error, 'active_in_wifi_only');
+
+  // Fill up to 32 slots and confirm 33rd evicts oldest unpinned slot (not pinned Cafe_5G, not current HomeNet)
+  repMode = 'cell_only'; repConnected = false;
+  const bulk = JSON.parse(files['/etc/f50app/wifi-profiles.json']);
+  for (let i = bulk.profiles.length; i < 32; i++) {
+    bulk.profiles.push({ ssid: `Spot_${i}`, band: '5g', encryption: 'psk2', key: `pass-${i}-1234`, note: '', pinned: false, created_at: 100 + i, updated_at: 100 + i, last_used_at: 100 + i });
+  }
+  files['/etc/f50app/wifi-profiles.json'] = JSON.stringify(bulk);
+  const rEvict = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_save'], stdin: JSON.stringify({ ssid: 'Hotel_New', key: 'hotel-1234', encryption: 'psk2', band: '5g', note: '酒店', connect: false }), now: 1798290100, ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rEvict.ok, 1);
+  assert.strictEqual(rEvict.count, 32);
+  const afterEvict = JSON.parse(files['/etc/f50app/wifi-profiles.json']).profiles.map(p => p.ssid);
+  assert(afterEvict.includes('Hotel_New') && afterEvict.includes('Cafe_5G') && afterEvict.includes('HomeNet'));
+  assert(!afterEvict.includes('Spot_2'), 'oldest unpinned slot should be evicted');
+
+  // Deleting staged HomeNet automatically falls back to newest remaining profile
+  const rDel = JSON.parse(runUcode(F50APP, { argv: ['call', 'wifi_profile_delete'], stdin: JSON.stringify({ ssid: 'HomeNet' }), ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rDel.ok, 1);
+  assert.strictEqual(uciStore['wireless.wwan_sta.ssid'], 'Hotel_New');
+
+  // Summary reports saved_count & saved_max
+  const rSum = JSON.parse(runUcode(F50APP, { argv: ['call', 'summary'], stdin: '{}', ...makeWifiEnv() }).stdout);
+  assert.strictEqual(rSum.uplink.wifi.saved_count, 31);
+  assert.strictEqual(rSum.uplink.wifi.saved_max, 32);
+  console.log('Saved Wi-Fi repeater profiles (32-slot) & select-best tests passed');
+}
   assert.strictEqual(callApp('device_set', rename, {...opts,busyLock:true}).error,'device_busy');
   const r=callApp('device_set',{mac,name:'G',owner:'guest'},{...opts,policyResults:[1,1]});
   assert(!r.ok && r.saved && r.error==='policy_pending');

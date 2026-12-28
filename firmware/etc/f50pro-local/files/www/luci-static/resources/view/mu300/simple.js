@@ -22,6 +22,10 @@ var callRouteMode = rpc.declare({ object: 'f50app', method: 'route_mode', params
 var callService = rpc.declare({ object: 'f50app', method: 'service', params: ['name', 'on'], expect: { '': {} } });
 var callNetcheck = rpc.declare({ object: 'f50app', method: 'netcheck', nobatch: true, expect: { '': {} } });
 var callCameraCheck = rpc.declare({ object: 'f50app', method: 'cameracheck', nobatch: true, expect: { '': {} } });
+var callWifiProfiles = rpc.declare({ object: 'f50app', method: 'wifi_profiles', params: ['scan'], nobatch: true, expect: { '': {} } });
+var callWifiProfileSave = rpc.declare({ object: 'f50app', method: 'wifi_profile_save', params: ['ssid', 'key', 'encryption', 'band', 'note', 'pinned', 'connect'], nobatch: true, expect: { '': {} } });
+var callWifiProfileUse = rpc.declare({ object: 'f50app', method: 'wifi_profile_use', params: ['ssid', 'connect'], nobatch: true, expect: { '': {} } });
+var callWifiProfileDelete = rpc.declare({ object: 'f50app', method: 'wifi_profile_delete', params: ['ssid'], nobatch: true, expect: { '': {} } });
 var callProbe = rpc.declare({ object: 'f50pro-repeater', method: 'probe_sims', nobatch: true, expect: { '': {} } });
 var callProbeStatus = rpc.declare({ object: 'f50pro-repeater', method: 'status', nobatch: true, expect: { '': {} } });
 var callRates = rpc.declare({ object: 'mu300rates', method: 'rates', nobatch: true, expect: { '': {} } });
@@ -164,6 +168,19 @@ var CSS = [
 '.fs-edit { display: grid; gap: 12px; margin-top: 8px; text-align: left; }',
 '.fs-edit label { display: grid; gap: 5px; font-size: 13px; color: var(--fs-t2); }',
 '.fs-edit input[type="text"] { width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 9px 12px; border-radius: 12px; border: 1px solid var(--f50-input-border, #7F8B9F); background: var(--f50-input-bg, #F3F5FA); color: var(--fs-t1); }',
+'.fs-edit input[type="password"], .fs-edit select { width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 9px 12px; border-radius: 12px; border: 1px solid var(--f50-input-border, #7F8B9F); background: var(--f50-input-bg, #F3F5FA); color: var(--fs-t1); }',
+'.fs-wlist { display: grid; gap: 10px; max-height: 58vh; overflow-y: auto; text-align: left; margin-top: 6px; padding-right: 2px; }',
+'.fs-wbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }',
+'.fs-wrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 14px; border: 1px solid var(--fs-line); background: var(--fs-inset); }',
+'.fs-wrow .m { min-width: 0; flex: 1; }',
+'.fs-wrow .m b { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 14px; word-break: break-word; }',
+'.fs-wrow .m small { display: block; font-size: 12px; color: var(--fs-t3); margin-top: 3px; }',
+'.fs-wacts { display: flex; flex-wrap: wrap; gap: 6px; flex: none; justify-content: flex-end; }',
+'.fs-wacts .fs-btn { height: 30px; padding: 0 11px; font-size: 12.5px; }',
+'.fs-wform { display: grid; gap: 10px; padding: 12px; border-radius: 14px; border: 1px solid var(--fs-border); background: var(--fs-card); }',
+'.fs-wform-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }',
+'.fs-wform label { display: grid; gap: 4px; font-size: 12.5px; color: var(--fs-t2); }',
+'.fs-wsec { font-size: 12.5px; font-weight: 600; color: var(--fs-t2); margin-top: 4px; }',
 '.fs-edit-own { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; background: var(--fs-inset); padding: 4px; border-radius: 12px; }',
 '.fs-edit-own button { font: inherit; font-size: 13px; border: 0; border-radius: 9px; padding: 7px 6px; background: transparent; color: var(--fs-t2); cursor: pointer; }',
 '.fs-edit-own button.on { background: var(--fs-seg-on); color: var(--fs-t1); font-weight: 600; box-shadow: 0 1px 3px rgba(20,26,51,.12); }',
@@ -352,6 +369,7 @@ return view.extend({
 			else if (act === 'probe') self.recheckCards();
 			else if (act === 'check') self.runCheck();
 			else if (act === 'camcheck') self.runCameraCheck();
+			else if (act === 'wifi-list') self.manageWifiProfiles();
 			else if (act === 'dev') self.editDevice(arg);
 			else if (act === 'bal') self.queryBalance(Number(arg));
 			else if (act === 'trend') self.selectTrendCard(Number(arg));
@@ -520,6 +538,9 @@ return view.extend({
 		var camBusy = !!(this._busy.cam || (this._cam && !this._cam.done) || (this._check && this._check.camera && !this._check.camera.done));
 		var up = s.uplink || {}, m = modeOf(up.mode), busy = !!this._busy.mode;
 		var hasWifi = !!(up.wifi && up.wifi.ssid);
+		var savedCount = (up.wifi && up.wifi.saved_count != null) ? up.wifi.saved_count : (hasWifi ? 1 : 0);
+		var savedMax = (up.wifi && up.wifi.saved_max) || 32;
+		var wifiNote = (up.wifi && up.wifi.note) ? '（' + up.wifi.note + '）' : '';
 		var fb = this._modeFallback;
 		var fbHtml = fb ? '<div class="fs-note">' + esc(fb.msg) +
 			(fb.mode ? ' <button type="button" class="fs-btn" data-act="revert-mode"' + (busy ? ' disabled' : '') + '>切回上一模式</button>' : '') + '</div>' : '';
@@ -530,6 +551,9 @@ return view.extend({
 			'<button type="button" data-act="primary" data-arg="wifi" class="' + (m.primary === 'wifi' ? 'on' : '') + '"' + (busy ? ' disabled' : '') + '>Wi-Fi 中继<small>' +
 				(hasWifi ? esc(up.wifi.ssid) : '连酒店 / 家里 Wi-Fi') + '</small></button></div>' +
 			fbHtml +
+			'<div class="fs-row"><div class="t"><b>常用中继 Wi-Fi <span class="fs-tag">已存 ' + esc(savedCount) + ' / ' + esc(savedMax) + '</span></b><span class="fs-muted">' +
+				(hasWifi ? ('当前槽位：' + esc(up.wifi.ssid + wifiNote) + ' · 按三下切 Wi-Fi 时自动匹配现场信号') : '可存家里、咖啡馆、酒店等多个 Wi-Fi，按三下自动识网连接') + '</span></div>' +
+				'<button type="button" class="fs-btn" data-act="wifi-list"' + (busy ? ' disabled' : '') + '>管理列表</button></div>' +
 			'<div class="fs-row"><div class="t"><b>断线自动切到另一条</b><span class="fs-muted">' +
 				(m.primary === 'cell' ? '流量卡断了改用 Wi-Fi，恢复后切回' : 'Wi-Fi 断了改用流量卡，恢复后切回') + '</span></div>' +
 				'<button type="button" class="fs-sw' + (m.auto ? ' on' : '') + '" data-act="auto" aria-label="断线自动切换"' + (busy ? ' disabled' : '') + '></button></div>' +
@@ -952,6 +976,234 @@ return view.extend({
 		});
 	},
 
+	manageWifiProfiles: function() {
+		var self = this;
+		var box = document.createElement('div');
+		box.className = 'fs-wlist';
+		box.innerHTML = '<div class="fs-muted">正在读取常用中继 Wi-Fi 列表…</div>';
+		var state = { data: null, scanning: false, busy: false, form: null };
+
+		function errText(code) {
+			var map = {
+				invalid_ssid: 'Wi-Fi 名称长度需为 1~32 字节且不含控制字符',
+				invalid_encryption: '不支持的加密方式',
+				invalid_key: '密码长度需为 8~63 位',
+				key_required: '请填写 Wi-Fi 密码（至少 8 位）',
+				slots_full: '32 个记忆槽位已全部置顶，请先取消某个置顶或删除旧项',
+				active_in_wifi_only: '当前正处于「仅 Wi-Fi 中继」且正在使用此 Wi-Fi，请先切回流量卡再删除',
+				wifi_profiles_busy: '另一个保存操作正在进行，请稍后重试',
+				not_found: '未找到该条 Wi-Fi 记忆'
+			};
+			return map[code] || code || '操作失败';
+		}
+
+		function render() {
+			var d = state.data;
+			if (!d || !d.ok) {
+				box.innerHTML = '<div class="fs-note">读取常用中继 Wi-Fi 列表失败，请刷新重试。</div>';
+				return;
+			}
+			var profs = d.profiles || [];
+			var nearby = d.nearby || [];
+			var html = '<div class="fs-wbar">' +
+				'<span class="fs-muted">已存 <b>' + esc(profs.length) + ' / ' + esc(d.max || 32) + '</b> 个（密码仅存于设备，按三下切 Wi-Fi 时自动选最佳信号）</span>' +
+				'<div class="fs-wacts">' +
+				'<button type="button" class="fs-btn" data-wact="scan"' + (state.scanning || state.busy ? ' disabled' : '') + '>' + (state.scanning ? '扫描中…' : '扫描附近 Wi-Fi') + '</button>' +
+				'<button type="button" class="fs-btn" data-wact="new"' + (state.busy ? ' disabled' : '') + '>+ 添加</button>' +
+				'</div></div>';
+
+			if (state.form) {
+				var f = state.form;
+				var encOpts = [
+					['psk2', 'WPA2-PSK（推荐）'],
+					['sae-mixed', 'WPA2/WPA3 混合'],
+					['sae', 'WPA3-SAE'],
+					['psk-mixed', 'WPA/WPA2 混合'],
+					['none', '开放（无密码）']
+				].map(function(o) {
+					return '<option value="' + o[0] + '"' + (f.encryption === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+				}).join('');
+				html += '<div class="fs-wform fs-edit">' +
+					'<div class="fs-wsec">' + (f.isEdit ? ('编辑 · ' + esc(f.ssid)) : '添加常用中继 Wi-Fi') + '</div>' +
+					'<label>Wi-Fi 名称 (SSID)<input type="text" data-wf="ssid" maxlength="32" value="' + esc(f.ssid || '') + '"' + (f.isEdit ? ' disabled' : '') + ' placeholder="例如 Cafe_5G"></label>' +
+					'<div class="fs-wform-grid">' +
+					'<label>频段<select data-wf="band"><option value="5g"' + (f.band === '5g' ? ' selected' : '') + '>5 GHz（优先高速）</option><option value="2g"' + (f.band !== '5g' ? ' selected' : '') + '>2.4 GHz（穿墙远）</option></select></label>' +
+					'<label>加密方式<select data-wf="enc">' + encOpts + '</select></label>' +
+					'</div>' +
+					'<label>密码<input type="password" data-wf="key" maxlength="63" autocomplete="new-password" value="' + esc(f.key || '') + '"' + (f.encryption === 'none' ? ' disabled' : '') + ' placeholder="' + (f.hasKey ? '已存记忆密码，留空保持不变' : '至少 8 位') + '"></label>' +
+					'<label>地点备注（可选）<input type="text" data-wf="note" maxlength="24" value="' + esc(f.note || '') + '" placeholder="如：家里、常去咖啡馆、出差酒店"></label>' +
+					'<label style="display:flex;align-items:center;gap:8px"><input type="checkbox" data-wf="pinned"' + (f.pinned ? ' checked' : '') + '>置顶（满 32 槽位时优先保留）</label>' +
+					'<div class="fs-wacts">' +
+					'<button type="button" class="fs-btn" data-wact="cancel-form">取消</button>' +
+					'<button type="button" class="fs-btn" data-wact="save-only"' + (state.busy ? ' disabled' : '') + '>仅存入记忆</button>' +
+					'<button type="button" class="fs-btn" data-wact="save-conn" style="background:var(--fs-ink);color:var(--fs-on-ink);border-color:var(--fs-ink)"' + (state.busy ? ' disabled' : '') + '>保存并连接</button>' +
+					'</div></div>';
+			}
+
+			if (!profs.length) {
+				html += '<div class="fs-note">还没有保存任何中继 Wi-Fi。可点击「扫描附近 Wi-Fi」或「+ 添加」。</div>';
+			} else {
+				html += '<div class="fs-wsec">已保存列表</div>';
+				profs.forEach(function(p, idx) {
+					var tags = '<span class="fs-tag">' + (p.band === '5g' ? '5G' : '2.4G') + '</span>';
+					if (p.note) tags += '<span class="fs-tag pool">' + esc(p.note) + '</span>';
+					if (p.pinned) tags += '<span class="fs-tag">置顶</span>';
+					if (p.connected) tags += '<span class="fs-tag on">当前已连</span>';
+					else if (p.active_slot) tags += '<span class="fs-tag me">待命槽位</span>';
+					if (p.visible) tags += '<span class="fs-tag">附近 ' + esc(p.signal) + ' dBm</span>';
+					html += '<div class="fs-wrow"><div class="m"><b>' + esc(p.ssid) + tags + '</b>' +
+						'<small>' + (p.encryption === 'none' ? '开放网络' : (p.has_key ? '密码已保存' : '待补密码')) + '</small></div>' +
+						'<div class="fs-wacts">' +
+						'<button type="button" class="fs-btn" data-wact="conn" data-idx="' + idx + '"' + (state.busy ? ' disabled' : '') + '>' + (p.connected ? '重连' : '连接') + '</button>' +
+						(!p.active_slot ? '<button type="button" class="fs-btn" data-wact="stage" data-idx="' + idx + '"' + (state.busy ? ' disabled' : '') + '>待命</button>' : '') +
+						'<button type="button" class="fs-btn" data-wact="edit" data-idx="' + idx + '"' + (state.busy ? ' disabled' : '') + '>编辑</button>' +
+						'<button type="button" class="fs-btn" data-wact="del" data-idx="' + idx + '"' + (state.busy || (d.route_mode === 'wifi_only' && p.connected) ? ' disabled' : '') + '>删除</button>' +
+						'</div></div>';
+				});
+			}
+
+			if (nearby.length) {
+				html += '<div class="fs-wsec">附近可添加的 Wi-Fi</div>';
+				nearby.forEach(function(n, nidx) {
+					html += '<div class="fs-wrow"><div class="m"><b>' + esc(n.ssid) +
+						'<span class="fs-tag">' + (n.band === '5g' ? '5G' : '2.4G') + '</span></b>' +
+						'<small>信道 ' + esc(n.channel || '--') + ' · ' + esc(n.enc_label || n.encryption) + ' · ' + esc(wifiLabel(n.signal)) + '</small></div>' +
+						'<div class="fs-wacts"><button type="button" class="fs-btn" data-wact="pick" data-nidx="' + nidx + '"' + (state.busy ? ' disabled' : '') + '>+ 填入</button></div></div>';
+				});
+			}
+			box.innerHTML = html;
+		}
+
+		function reload(doScan) {
+			if (doScan) state.scanning = true;
+			render();
+			return callWifiProfiles(!!doScan).then(function(r) {
+				if (r && r.ok) state.data = r;
+				else M.toast('读取失败：' + errText(r && r.error), { type: 'error' });
+			}).catch(function() {
+				M.toast('读取中继列表超时', { type: 'warn' });
+			}).finally(function() {
+				state.scanning = false;
+				render();
+			});
+		}
+
+		function readForm() {
+			var ssidEl = box.querySelector('[data-wf="ssid"]');
+			var bandEl = box.querySelector('[data-wf="band"]');
+			var encEl = box.querySelector('[data-wf="enc"]');
+			var keyEl = box.querySelector('[data-wf="key"]');
+			var noteEl = box.querySelector('[data-wf="note"]');
+			var pinEl = box.querySelector('[data-wf="pinned"]');
+			return {
+				ssid: state.form && state.form.isEdit ? state.form.ssid : String((ssidEl && ssidEl.value) || '').trim(),
+				band: String((bandEl && bandEl.value) || '5g'),
+				encryption: String((encEl && encEl.value) || 'psk2'),
+				key: String((keyEl && keyEl.value) || ''),
+				note: String((noteEl && noteEl.value) || '').trim(),
+				pinned: !!(pinEl && pinEl.checked)
+			};
+		}
+
+		box.addEventListener('change', function(ev) {
+			if (ev.target && ev.target.getAttribute('data-wf') === 'enc' && state.form) {
+				var f = readForm();
+				state.form.ssid = f.ssid;
+				state.form.band = f.band;
+				state.form.encryption = f.encryption;
+				state.form.key = f.encryption === 'none' ? '' : f.key;
+				state.form.note = f.note;
+				state.form.pinned = f.pinned;
+				render();
+			}
+		});
+
+		box.addEventListener('click', function(ev) {
+			var b = ev.target.closest('[data-wact]');
+			if (!b || b.disabled) return;
+			var act = b.getAttribute('data-wact');
+			var profs = (state.data && state.data.profiles) || [];
+			var nearby = (state.data && state.data.nearby) || [];
+			if (act === 'scan') {
+				reload(true);
+			} else if (act === 'new') {
+				state.form = { isEdit: false, ssid: '', band: '5g', encryption: 'psk2', key: '', note: '', pinned: false, hasKey: false };
+				render();
+			} else if (act === 'cancel-form') {
+				state.form = null;
+				render();
+			} else if (act === 'pick') {
+				var n = nearby[Number(b.getAttribute('data-nidx'))];
+				if (!n) return;
+				state.form = { isEdit: false, ssid: n.ssid, band: n.band || '5g', encryption: n.encryption || 'psk2', key: '', note: '', pinned: false, hasKey: false };
+				render();
+			} else if (act === 'edit') {
+				var ep = profs[Number(b.getAttribute('data-idx'))];
+				if (!ep) return;
+				state.form = { isEdit: true, ssid: ep.ssid, band: ep.band, encryption: ep.encryption, key: '', note: ep.note || '', pinned: !!ep.pinned, hasKey: !!ep.has_key };
+				render();
+			} else if (act === 'save-only' || act === 'save-conn') {
+				var f = readForm();
+				if (!f.ssid) { M.toast('请填写 Wi-Fi 名称', { type: 'warn' }); return; }
+				var doConn = (act === 'save-conn');
+				state.busy = true;
+				render();
+				callWifiProfileSave(f.ssid, f.key, f.encryption, f.band, f.note, f.pinned, doConn).then(function(r) {
+					if (!r || !r.ok) {
+						M.toast(errText(r && r.error), { type: 'error' });
+						if (r && r.saved) { state.form = null; return reload(false); }
+						return;
+					}
+					state.form = null;
+					M.toast(doConn ? ('已保存并开始连接「' + f.ssid + '」') : ('已存入记忆「' + f.ssid + '」'), { type: 'success' });
+					self.refreshSoon([800, 3500]);
+					return reload(false);
+				}).catch(function() {
+					M.toast('请求中断，请刷新查看状态', { type: 'warn' });
+				}).finally(function() {
+					state.busy = false;
+					render();
+				});
+			} else if (act === 'conn' || act === 'stage') {
+				var tp = profs[Number(b.getAttribute('data-idx'))];
+				if (!tp) return;
+				var conn = (act === 'conn');
+				state.busy = true;
+				render();
+				callWifiProfileUse(tp.ssid, conn).then(function(r) {
+					if (!r || !r.ok) { M.toast(errText(r && r.error), { type: 'error' }); return; }
+					M.toast(conn ? ('正在连接「' + tp.ssid + '」，Wi-Fi 将短暂切换…') : ('已将「' + tp.ssid + '」设为待命槽位（不断当前网络）'), { type: 'success' });
+					self.refreshSoon([800, 3500]);
+					return reload(false);
+				}).catch(function() {
+					M.toast('请求中断，请刷新查看状态', { type: 'warn' });
+				}).finally(function() {
+					state.busy = false;
+					render();
+				});
+			} else if (act === 'del') {
+				var dp = profs[Number(b.getAttribute('data-idx'))];
+				if (!dp) return;
+				state.busy = true;
+				render();
+				callWifiProfileDelete(dp.ssid).then(function(r) {
+					if (!r || !r.ok) { M.toast(errText(r && r.error), { type: 'error' }); return; }
+					M.toast('已从记忆删除「' + dp.ssid + '」', { type: 'success' });
+					self.refreshSoon([500]);
+					return reload(false);
+				}).catch(function() {
+					M.toast('删除请求中断，请刷新核实', { type: 'warn' });
+				}).finally(function() {
+					state.busy = false;
+					render();
+				});
+			}
+		});
+
+		reload(false);
+		M.confirmBox('常用中继 Wi-Fi 记忆列表', '', { content: box, okText: '完成' });
+	},
+
 	setMode: function(primary, auto, skipConfirm) {
 		var self = this, s = this._sum;
 		if (!s || this._busy.mode) return;
@@ -960,9 +1212,9 @@ return view.extend({
 		var p = primary || cur.primary, a = auto == null ? cur.auto : auto;
 		var mode = p === 'wifi' ? (a ? 'wifi_first' : 'wifi_only') : (a ? 'cell_first' : 'cell_only');
 		if (mode === prevMode) return;
-		if (p === 'wifi' && !(s.uplink.wifi && s.uplink.wifi.ssid)) {
-			M.alertBox('还没有设置上级 Wi-Fi', '先到「Wi-Fi 中继」选择要连接的酒店或家里 Wi-Fi，再回来切换。', { okText: '知道了' })
-				.then(function() { location.href = L.url('admin/network/wifi-repeater'); });
+		if (p === 'wifi' && !(s.uplink.wifi && (s.uplink.wifi.ssid || s.uplink.wifi.saved_count > 0))) {
+			M.alertBox('还没有设置上级 Wi-Fi', '先添加至少一个常用中继 Wi-Fi（如家里或酒店），再回来切换。', { okText: '去添加' })
+				.then(function() { self.manageWifiProfiles(); });
 			return;
 		}
 		var wifiConnected = !!(s.uplink && s.uplink.wifi && s.uplink.wifi.connected);

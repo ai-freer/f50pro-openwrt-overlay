@@ -397,6 +397,10 @@ function makeView({ rpcImpl, confirmBox = async () => true, toast = () => {}, Si
       o.toggleService('openclash', true);
       await new Promise(r => setTimeout(r, 10));
       assert(confirms[0].msg.includes('已信任（自用 / 家人）'), 'OpenClash confirm copy must mention trusted whitelist');
+      o.paintMode({ uplink: { mode: 'cell_only', wifi: { ssid: 'HomeNet', saved_count: 3, saved_max: 32, note: '家里' } }, services: {} });
+      assert(o.q('mode').innerHTML.includes('常用中继 Wi-Fi'), 'mode card must show saved Wi-Fi profiles row');
+      assert(o.q('mode').innerHTML.includes('已存 3 / 32'), 'mode card must show saved count');
+      assert(o.q('mode').innerHTML.includes('data-act="wifi-list"'), 'mode card must expose manage button');
       console.log('S02/S03 editDevice trusted whitelist & OpenClash copy tests passed');
     } finally {
       global.document = prevDoc;

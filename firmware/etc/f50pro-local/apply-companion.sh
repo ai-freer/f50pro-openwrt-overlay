@@ -152,15 +152,47 @@ if [ -f "$HOME_JS" ]; then
     fi
 fi
 
-# 主题模板：所有高级页顶栏加「简洁 / 高级」切换（mode-toggle.js?v=4）
+# 主题模板：所有高级页顶栏加「简洁 / 高级」切换（mode-toggle.js?v=5）
 HDR=/usr/share/ucode/luci/template/themes/f50v3/header.ut
 if [ -f "$HDR" ]; then
-    if grep -qE 'f50app/mode-toggle\.js\?v=[123]' "$HDR"; then
-        sed -i -E 's#f50app/mode-toggle\.js\?v=[123]#f50app/mode-toggle.js?v=4#' "$HDR"
-        logger -t f50pro-local "companion: bumped $HDR mode-toggle.js to v4" || true
+    if grep -qE 'f50app/mode-toggle\.js\?v=[1234]' "$HDR"; then
+        sed -i -E 's#f50app/mode-toggle\.js\?v=[1234]#f50app/mode-toggle.js?v=5#' "$HDR"
+        logger -t f50pro-local "companion: bumped $HDR mode-toggle.js to v5" || true
     elif ! grep -q 'f50app/mode-toggle.js' "$HDR" && grep -q '</head>' "$HDR"; then
-        sed -i 's#</head>#\t\t<script src="/luci-static/f50app/mode-toggle.js?v=4" defer></script>\n\t</head>#' "$HDR"
+        sed -i 's#</head>#\t\t<script src="/luci-static/f50app/mode-toggle.js?v=5" defer></script>\n\t</head>#' "$HDR"
         grep -q 'f50app/mode-toggle.js' "$HDR" && logger -t f50pro-local "companion: patched $HDR" || true
+    fi
+fi
+
+# 修补 /usr/libexec/rpcd/f50pro-repeater：支持 32 槽位记忆密码回查与连接后自动入库
+REP_RPCD=/usr/libexec/rpcd/f50pro-repeater
+if [ -f "$REP_RPCD" ] && ! grep -q 'F50 wifi-profiles hook' "$REP_RPCD"; then
+    awk '
+        /if \(length\(key\) == 0 && secs\.sta && secs\.sta\.ssid == ssid && length\(secs\.sta\.key \|\| '\'''\''\) >= 8\) \{/ {
+            print "        /* F50 wifi-profiles hook */"
+            print "        if (length(key) == 0) {"
+            print "            let _wp_raw = fs.readfile(\"/etc/f50app/wifi-profiles.json\");"
+            print "            if (_wp_raw) { try { let _wp = json(_wp_raw); if (type(_wp?.profiles) == \"array\") { for (let _p in _wp.profiles) { if (_p && _p.ssid == ssid && length(_p.key || \"\") >= 8) { key = _p.key; break; } } } } catch (e) {} }"
+            print "        }"
+            print
+            next
+        }
+        /c\.commit\('\''wireless'\''\);/ && in_connect {
+            print
+            print "        system(\"/opt/mu300/bin/f50pro-wifi-profiles sync-from-uci >/dev/null 2>&1\");"
+            next
+        }
+        /^function do_connect\(/ { in_connect = 1 }
+        /^function do_disconnect\(/ { in_connect = 0 }
+        { print }
+    ' "$REP_RPCD" > "$REP_RPCD.tmp.$$"
+    if grep -q 'F50 wifi-profiles hook' "$REP_RPCD.tmp.$$" && /usr/bin/ucode "$REP_RPCD.tmp.$$" list >/dev/null 2>&1; then
+        chown 0:0 "$REP_RPCD.tmp.$$" && chmod 755 "$REP_RPCD.tmp.$$" && mv -f "$REP_RPCD.tmp.$$" "$REP_RPCD"
+        NEED_RPCD=1
+        logger -t f50pro-local "companion: patched $REP_RPCD (wifi-profiles hook)" || true
+    else
+        rm -f "$REP_RPCD.tmp.$$"
+        logger -t f50pro-local "companion: WARN refused invalid patch for $REP_RPCD" || true
     fi
 fi
 
@@ -196,6 +228,9 @@ if ! uci -q show rpcd | grep -q "username='f50app'"; then
     logger -t f50pro-local "companion: rpcd login f50app missing (re-run deployment to recreate)" || true
 fi
 
+if [ -x /opt/mu300/bin/f50pro-wifi-profiles ]; then
+    /opt/mu300/bin/f50pro-wifi-profiles sync-from-uci >/dev/null 2>&1 || true
+fi
 [ "$NEED_MENU" = 1 ] && rm -f /tmp/luci-indexcache* 2>/dev/null
-[ "$NEED_RPCD" = 1 ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+[ "$NEED_RPCD" = 1 ] && /etc/init.d/rpcd restart >/dev/null 2>&1
 exit 0

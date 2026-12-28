@@ -2654,6 +2654,9 @@ apply_data_mode_internal() {
                 return 1
             fi
             ubus call network reload >/dev/null 2>&1 9>&- || true
+            if [ -x "$BIN/f50pro-wifi-profiles" ] && [ -d /sys/class/ieee80211/phy0 ]; then
+                "$BIN/f50pro-wifi-profiles" select-best >/dev/null 2>&1 9>&- || true
+            fi
             wireless_mutated=1
             if ! F50PRO_ASYNC_WIFI_RELOAD=0 apply_repeater_wifi_profile; then
                 _rollback_failed_cutover wifi_only
@@ -4187,6 +4190,11 @@ print(net || "wwan");
     uci commit network || return 1
     sta_ssid="$(uci -q get wireless.wwan_sta.ssid || true)"
     sta_dis="$(uci -q get wireless.wwan_sta.disabled || echo 0)"
+    if [ -x "$BIN/f50pro-wifi-profiles" ] && [ -d /sys/class/ieee80211/phy0 ] && \
+       ! iw dev phy0-sta0 link 2>/dev/null | grep -q 'Connected to '; then
+        "$BIN/f50pro-wifi-profiles" select-best >/dev/null 2>&1 9>&- || true
+        sta_ssid="$(uci -q get wireless.wwan_sta.ssid || true)"
+    fi
     if [ -n "$sta_ssid" ] && [ "$sta_dis" = "1" ]; then
         F50PRO_ASYNC_WIFI_RELOAD=1 apply_repeater_wifi_profile
     fi

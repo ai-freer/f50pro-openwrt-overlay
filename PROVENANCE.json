@@ -164,7 +164,7 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "23a10e8c7ae480e9c2194a192747c6094d6808f876a2a79ead52f9dafe5aec62",
+      "sha256": "6fda8409703114cf1657734549dbb02c431931b27ab02e972788c20edabd6c34",
       "fragment": "LuCI page and theme template matches and replacement fragments"
     },
     "firmware/etc/f50pro-local/apply.sh": {
@@ -172,7 +172,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "f44e48aeadc5aab0db6be15646d1f54c37e9c39feb0ec1d15513d5178443009c"
+      "sha256": "fb489887836c48570764b22437174e5aa2f4fd4d384ad618b0064d477528c5ed"
     },
     "firmware/etc/f50pro-local/files/etc/hotplug.d/iface/97-f50pro-data-mode": {
       "scope": "modified image source",
@@ -260,6 +260,13 @@
       ],
       "sha256": "427a470ecf63874a12710ef3568ad56b0d45e404f28518b547311e1c6ea3a817"
     },
+    "firmware/etc/f50pro-local/files/opt/mu300/bin/f50pro-wifi-profiles": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "0114928efabb66ec1b8ae7414f86c1e523a1cb0b0f0b8bf7fe5f785dfac070cd"
+    },
     "firmware/etc/f50pro-local/files/opt/mu300/bin/mu300-data-sim": {
       "scope": "modified image source",
       "sources": [
@@ -323,7 +330,7 @@
         "kit",
         "mitnc"
       ],
-      "sha256": "3c9efee803e7b635c821ee910b40c95a6c8bd751d9c94c66b7090523a4b1a61e",
+      "sha256": "1f281d46aefaf7fa93039b5f7fc4ced1e18a0232a2e3152500eeaef40f24a60e",
       "image_path": "/openwrt/usr/libexec/f50pro-key-dispatch.sh",
       "base_sha256": "e88f1236af5aa003d512a1c631e511c1b389769859d113229d481c10afecba14",
       "component": "keys-led",
@@ -337,7 +344,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "0b317df0d2839cb91a556265ed216f9e518ee800b5a84e7f2cd29ce1d18840a7"
+      "sha256": "e17268f5a55861f4d3582aaa2d2521f0e60d3ed016c99edc77149f348c58b7c2"
     },
     "firmware/etc/f50pro-local/files/usr/libexec/rpcd/mu300dash": {
       "scope": "modified image source",
@@ -469,7 +476,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "308f33871e18c1cfdca64009f7cc13f1eb78c00c43b38ee165e5054083895283"
+      "sha256": "e8fb421a1cb93a9a65724b8541d114342babd0501042b1954807344c33fe251b"
     },
     "firmware/etc/f50pro-local/files/usr/share/ucode/mu300/dash.uc": {
       "scope": "modified image source",
@@ -531,7 +538,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "4c49760859667d05a34fab98ba7ded9948cb84c5ed31fdc5c8cf390a8d31dd58"
+      "sha256": "1edad69484502e1bdc20396c6eaa1b54ed694e9ac01dc6b020fab2fadc1bb975"
     },
     "firmware/etc/f50pro-local/files/www/luci-static/resources/mu300/sim-core.js": {
       "scope": "modified image source",
@@ -575,7 +582,7 @@
         "framework",
         "mitnc"
       ],
-      "sha256": "f8f7ad92dfe5151e5f8437a0a7d352908b5ceb553d0a7180313e152f04cbc982",
+      "sha256": "6e894b75c00d2fcc1b274051e88e22ee697d0f0b9d520952c0c261e9eeabbc5a",
       "fragment": "theme-f50v3 2.2.45 header.ut, three theme selector SVGs"
     },
     "firmware/tests/run-all.sh": {
@@ -590,7 +597,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "01eb46ca0ca3ace66e898a918666ab14a8521cdb0162ffbdbce4aa5dfaa2893f"
+      "sha256": "e399a8082e98509edd1b2a6d5319e846d6077693486a22edee747b557af16eff"
     },
     "firmware/tests/test-cell-guard.sh": {
       "scope": "offline tests or synthetic data",
@@ -632,7 +639,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "a4ab4e40f7ea53f3ec591c7b7fcef18204d80404a90d9f478a1d21cad0d706e4"
+      "sha256": "59e0a6a1bb3af761bd8bcea3468027acd4f53662c717022b6c41a23ee8ded2fe"
     },
     "firmware/tests/test-site-defaults.py": {
       "scope": "offline tests or synthetic data",

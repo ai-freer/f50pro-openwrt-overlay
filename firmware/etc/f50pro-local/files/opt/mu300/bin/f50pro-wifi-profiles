@@ -1,0 +1,322 @@
+#!/usr/bin/ucode
+// f50pro-wifi-profiles — 32-slot saved Wi-Fi repeater profile store & best-signal picker.
+// Stores credentials only in /etc/f50app/wifi-profiles.json (mode 0600, preserved across upgrades).
+// Commands:
+//   sync-from-uci  Import/update current wireless.wwan_sta into the saved profile list.
+//   select-best    Scan nearby APs and stage the strongest saved profile into wireless.wwan_sta.
+'use strict';
+import * as fs from 'fs';
+import * as ubus from 'ubus';
+import * as uci from 'uci';
+
+const APP_DIR = '/etc/f50app';
+const PROFILES_FILE = APP_DIR + '/wifi-profiles.json';
+const LOCK_FILE = '/var/run/f50pro-wifi-profiles.lock';
+const MAX_PROFILES = 32;
+const ALLOWED_ENC = ['none', 'psk', 'psk2', 'psk-mixed', 'sae', 'sae-mixed'];
+
+function has_ctrl(s) {
+	let n = length(s);
+	for (let i = 0; i < n; i++) {
+		let b = ord(s, i);
+		if (b < 32 || b == 127) return true;
+	}
+	return false;
+}
+
+function is_valid_ssid(s) {
+	return type(s) == 'string' && length(s) >= 1 && length(s) <= 32 && !has_ctrl(s);
+}
+
+function is_valid_key(enc, key) {
+	if (enc == 'none') return true;
+	return type(key) == 'string' && length(key) >= 8 && length(key) <= 63 && !has_ctrl(key);
+}
+
+function norm_enc(enc) {
+	let e = '' + (enc || 'psk2');
+	return index(ALLOWED_ENC, e) >= 0 ? e : 'psk2';
+}
+
+function norm_band(b) {
+	return ('' + (b || '2g')) == '5g' ? '5g' : '2g';
+}
+
+function getpid() {
+	let s = fs.readlink('/proc/self');
+	return match(s || '', /^[0-9]+$/) ? s : '0';
+}
+
+function read_profiles_raw() {
+	let t = fs.readfile(PROFILES_FILE);
+	if (t == null) return [];
+	let obj = null;
+	try { obj = json(t); } catch (e) { return null; }
+	if (type(obj) == 'object' && type(obj.profiles) == 'array') return obj.profiles;
+	return null;
+}
+
+function write_profiles_raw(list) {
+	fs.mkdir(APP_DIR, 448); // 0700
+	let tmp = PROFILES_FILE + '.tmp.' + getpid();
+	let data = sprintf('%J\n', { version: 1, max: MAX_PROFILES, updated_at: time(), profiles: list });
+	if (fs.writefile(tmp, data) != length(data)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	fs.chmod(tmp, 384); // 0600
+	if (!fs.rename(tmp, PROFILES_FILE)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function evict_if_full(list, cur_ssid) {
+	while (length(list) >= MAX_PROFILES) {
+		let victim = -1;
+		let oldest = null;
+		for (let i = 0; i < length(list); i++) {
+			let p = list[i];
+			if (!p || p.pinned || p.ssid == cur_ssid) continue;
+			let ts = int(p.last_used_at || p.updated_at || 0);
+			if (oldest == null || ts < oldest) {
+				oldest = ts;
+				victim = i;
+			}
+		}
+		if (victim < 0) return null;
+		let next_list = [];
+		for (let i = 0; i < length(list); i++) {
+			if (i != victim) push(next_list, list[i]);
+		}
+		list = next_list;
+	}
+	return list;
+}
+
+function with_lock(fn) {
+	let lk = fs.open(LOCK_FILE, 'w');
+	if (!lk) return { ok: 0, error: 'lock_open_failed' };
+	if (!lk.lock('xn')) {
+		lk.close();
+		return { ok: 0, error: 'wifi_profiles_busy' };
+	}
+	let res = null;
+	try {
+		res = fn();
+	} catch (e) {
+		res = { ok: 0, error: 'internal_error' };
+	}
+	lk.close();
+	return res;
+}
+
+function sync_from_uci_unlocked(c, list) {
+	let ssid = c.get('wireless', 'wwan_sta', 'ssid') || '';
+	if (!is_valid_ssid(ssid)) return { synced: false, list: list, ssid: '' };
+	let enc = norm_enc(c.get('wireless', 'wwan_sta', 'encryption') || 'psk2');
+	let key = enc == 'none' ? '' : (c.get('wireless', 'wwan_sta', 'key') || '');
+	if (!is_valid_key(enc, key)) return { synced: false, list: list, ssid: ssid };
+	let band = norm_band(c.get('wireless', 'wwan_sta', 'f50pro_band') || '2g');
+	let now = time();
+	let found = -1;
+	for (let i = 0; i < length(list); i++) {
+		if (list[i] && list[i].ssid == ssid) { found = i; break; }
+	}
+	if (found >= 0) {
+		let cur = list[found];
+		let changed = (cur.encryption != enc || cur.key != key || cur.band != band);
+		cur.encryption = enc;
+		cur.key = key;
+		cur.band = band;
+		if (changed) {
+			cur.updated_at = now;
+			cur.last_used_at = now;
+			write_profiles_raw(list);
+		}
+		return { synced: true, changed: changed, list: list, ssid: ssid };
+	}
+	let trimmed = evict_if_full(list, ssid);
+	if (trimmed == null) {
+		return { synced: false, error: 'slots_full', list: list, ssid: ssid };
+	}
+	list = trimmed;
+	push(list, {
+		ssid: ssid,
+		band: band,
+		encryption: enc,
+		key: key,
+		note: '',
+		pinned: false,
+		created_at: now,
+		updated_at: now,
+		last_used_at: now
+	});
+	write_profiles_raw(list);
+	return { synced: true, changed: true, list: list, ssid: ssid };
+}
+
+function unescape_ssid(raw) {
+	return replace('' + (raw || ''), /\\x([0-9a-fA-F]{2})/g, (m, h) => {
+		let n = 0;
+		for (let i = 0; i < 2; i++) {
+			let ch = ord(lc(h), i);
+			let v = (ch >= 48 && ch <= 57) ? (ch - 48) : (ch - 87);
+			n = n * 16 + v;
+		}
+		return chr(n);
+	});
+}
+
+function scan_iw_fallback() {
+	if (!fs.stat('/sys/class/net/phy0-ap0')) return [];
+	let p = fs.popen('iw dev phy0-ap0 scan ap-force 2>/dev/null', 'r');
+	if (!p) return [];
+	let out = p.read('all') || '';
+	p.close();
+	let items = [];
+	let lines = split(out, '\n');
+	let cur = null;
+	for (let line in lines) {
+		if (match(line, /^BSS\s+/)) {
+			if (cur && cur.ssid) push(items, cur);
+			cur = { ssid: '', band: '2g', signal: -100 };
+			continue;
+		}
+		if (!cur) continue;
+		let mf = match(line, /^\s*freq:\s*([0-9]+)/);
+		if (mf) {
+			let fq = int(mf[1]);
+			cur.band = fq > 3000 ? '5g' : '2g';
+			continue;
+		}
+		let ms = match(line, /^\s*signal:\s*(-?[0-9]+(?:\.[0-9]+)?)/);
+		if (ms) {
+			cur.signal = int(ms[1]);
+			continue;
+		}
+		let mn = match(line, /^\s*SSID:\s*(.*)$/);
+		if (mn) {
+			cur.ssid = unescape_ssid(mn[1]);
+		}
+	}
+	if (cur && cur.ssid) push(items, cur);
+	return items;
+}
+
+function scan_air() {
+	let items = [];
+	let conn = null;
+	try { conn = ubus.connect(null, 8); } catch (e) { conn = null; }
+	if (conn) {
+		let raw = conn.call('iwinfo', 'scan', { device: 'radio0' });
+		conn.disconnect();
+		if (raw && type(raw.results) == 'array') {
+			let results = raw.results;
+			for (let r in results) {
+				if (!r || !r.ssid || length(r.ssid) == 0) continue;
+				let b = (r.band == 5 || int(r.channel || 0) > 14) ? '5g' : '2g';
+				push(items, { ssid: '' + r.ssid, band: b, signal: int(r.signal || -100) });
+			}
+		}
+	}
+	if (length(items) == 0) {
+		items = scan_iw_fallback();
+	}
+	return items;
+}
+
+function log_info(msg) {
+	let safe = replace('' + (msg || ''), /[^a-zA-Z0-9_.:=\- ]/g, '_');
+	let p = fs.popen('logger -t f50pro-wifi-profiles "' + safe + '" 2>/dev/null', 'r');
+	if (p) p.close();
+}
+
+let cmd = ARGV[0] || '';
+if (cmd == 'sync-from-uci') {
+	let out = with_lock(() => {
+		let c = uci.cursor();
+		let list = read_profiles_raw();
+		if (list == null) return { ok: 0, error: 'profiles_corrupt' };
+		let r = sync_from_uci_unlocked(c, list);
+		if (r.error) return { ok: 0, error: r.error };
+		return { ok: 1, synced: !!r.synced, ssid: r.ssid, count: length(r.list) };
+	});
+	print(sprintf('%J\n', out));
+} else if (cmd == 'select-best') {
+	let out = with_lock(() => {
+		let c = uci.cursor();
+		let list = read_profiles_raw();
+		if (list == null) return { ok: 0, error: 'profiles_corrupt' };
+		let sr = sync_from_uci_unlocked(c, list);
+		list = sr.list;
+		let cur_ssid = c.get('wireless', 'wwan_sta', 'ssid') || '';
+		if (length(list) == 0) return { ok: 1, matched: false, reason: 'empty' };
+
+		let air = scan_air();
+		if (length(air) == 0) return { ok: 1, matched: false, reason: 'no_scan' };
+
+		// Map best observed signal per (ssid, band)
+		let obs = {};
+		for (let a in air) {
+			let k = a.ssid + '\n' + a.band;
+			if (obs[k] == null || a.signal > obs[k]) obs[k] = a.signal;
+		}
+
+		let best = null;
+		for (let i = 0; i < length(list); i++) {
+			let prof = list[i];
+			if (!prof || !is_valid_ssid(prof.ssid)) continue;
+			let pref_band = norm_band(prof.band);
+			let alt_band = pref_band == '5g' ? '2g' : '5g';
+			let sig_pref = obs[prof.ssid + '\n' + pref_band];
+			let sig_alt = obs[prof.ssid + '\n' + alt_band];
+			let cand_band = null;
+			let sig = null;
+			let bonus = (prof.pinned ? 3 : 0) + (prof.ssid == cur_ssid ? 2 : 0);
+			let score = null;
+			if (sig_pref != null) {
+				cand_band = pref_band;
+				sig = sig_pref;
+				score = sig + (cand_band == '5g' && sig >= -78 ? 8 : 0) + bonus;
+			} else if (sig_alt != null) {
+				cand_band = alt_band;
+				sig = sig_alt;
+				score = sig - 6 + bonus;
+			} else {
+				continue;
+			}
+			if (!best || score > best.score) {
+				best = { idx: i, prof: prof, cand_band: cand_band, sig: sig, score: score };
+			}
+		}
+
+		if (!best) return { ok: 1, matched: false, reason: 'none_on_air' };
+
+		let p = best.prof;
+		let enc = norm_enc(p.encryption);
+		let key = enc == 'none' ? '' : ('' + (p.key || ''));
+		if (!is_valid_key(enc, key)) return { ok: 0, error: 'invalid_saved_key' };
+
+		c.set('wireless', 'wwan_sta', 'wifi-iface');
+		c.set('wireless', 'wwan_sta', 'device', 'radio0');
+		c.set('wireless', 'wwan_sta', 'mode', 'sta');
+		c.set('wireless', 'wwan_sta', 'network', 'wwan');
+		c.set('wireless', 'wwan_sta', 'ssid', p.ssid);
+		c.set('wireless', 'wwan_sta', 'encryption', enc);
+		c.set('wireless', 'wwan_sta', 'f50pro_band', best.cand_band);
+		if (enc == 'none') c.delete('wireless', 'wwan_sta', 'key');
+		else c.set('wireless', 'wwan_sta', 'key', key);
+		c.commit('wireless');
+
+		list[best.idx].last_used_at = time();
+		write_profiles_raw(list);
+		log_info('select-best: matched band=' + best.cand_band + ' signal=' + best.sig);
+		return { ok: 1, matched: true, ssid: p.ssid, band: best.cand_band, signal: best.sig };
+	});
+	print(sprintf('%J\n', out));
+} else {
+	print('{"ok":0,"error":"usage"}\n');
+	exit(2);
+}

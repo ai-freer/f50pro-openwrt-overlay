@@ -3,12 +3,12 @@
     "description": "F50 LuCI Web 管理会话扩展：完整伴侣接口（含用量趋势、设备标记与短信查余额）",
     "read": {
       "ubus": {
-        "f50app": [ "summary", "switch_status", "history", "balance_get" ]
+        "f50app": [ "summary", "switch_status", "history", "balance_get", "wifi_profiles" ]
       }
     },
     "write": {
       "ubus": {
-        "f50app": [ "switch_card", "route_mode", "service", "netcheck", "cameracheck", "device_set", "balance_query" ]
+        "f50app": [ "switch_card", "route_mode", "service", "netcheck", "cameracheck", "device_set", "balance_query", "wifi_profile_save", "wifi_profile_use", "wifi_profile_delete" ]
       }
     }
   }
