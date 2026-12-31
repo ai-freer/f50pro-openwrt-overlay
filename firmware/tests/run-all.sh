@@ -15,6 +15,13 @@ for f in \
   firmware/etc/f50pro-local/files/usr/sbin/u30pro-usb; do
   sh -n "$f"
 done
+for f in \
+  companion/F50Pro/build.sh \
+  companion/F50Pro/test.sh \
+  companion/F50Pro/install-launch-agent.sh \
+  companion/F50Pro/pair-device.sh; do
+  bash -n "$f"
+done
 for f in $(find firmware/etc/f50pro-local/files -type f | sort); do
   rel="${f#firmware/etc/f50pro-local/files/}"
   first_two="$(head -c 2 "$f" 2>/dev/null || true)"
@@ -159,4 +166,11 @@ echo "=== 9. Site-independent defaults ==="
 python3 -B firmware/tests/test-site-defaults.py
 echo "=== 10. Distribution notices, inventory and asset integrity ==="
 python3 -B firmware/tests/test-notices.py
+if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
+  echo "=== 11. macOS companion offline tests & build ==="
+  bash companion/F50Pro/test.sh
+  BUILD_TMP="$(mktemp -d)"
+  trap 'rm -rf "$BUILD_TMP"' EXIT
+  bash companion/F50Pro/build.sh "$BUILD_TMP/F50 Pro.app"
+fi
 echo "ALL FIRMWARE CHECKS PASSED"

@@ -103,7 +103,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "366ce31f1ba2372fa3d29373cb52b3b62338fd783e2679502ba7922a28db3d2d"
+      "sha256": "b752395e9ca4673c8ad84be9e212f67e9585d60d9ac1e18b8944db548e141353"
     },
     "THIRD_PARTY_NOTICES.md": {
       "scope": "local explanations and verbatim upstream notice",
@@ -119,6 +119,174 @@
         "mitnc"
       ],
       "sha256": "3628840c70e5578488a1a160c881a9c50b601acf6407ee73f60a92c6586c6dc2"
+    },
+    "companion/F50Pro/App.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "97d3023e6ab910d62fbeec353108493716a616c3130f108cfde49426f289bda0"
+    },
+    "companion/F50Pro/AppIcon.icns": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "cc43f3490a4b8968d0b47f613af0216fc2de8a617ae226c0e911dd128185f72b"
+    },
+    "companion/F50Pro/ClashTun.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "64eb5a7e9f67a25d720e994d28489aafa10f01b920a7da2170fa089f655baef5"
+    },
+    "companion/F50Pro/Dashboard.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "332fbab55b33c50fd3ae82ce58249ee74d59d5fd95e9ef84a571e0c0cd245fcf"
+    },
+    "companion/F50Pro/Info.plist": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "a75e8cb9b1655ef01141a1979d8bc2a884e9b48aae271082031a0717e3908f28"
+    },
+    "companion/F50Pro/Lifecycle.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "ca93d013d3380a69ea5961c50eac49ca5db71fb9b223c87eee1baf3ec040aa74"
+    },
+    "companion/F50Pro/Model.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "4670b1f72a10778b4ca4f3f4c5bc390ce23e3352c9716aeceec5f377d4476121"
+    },
+    "companion/F50Pro/Monitor.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "0e61a1da1361138966d0c7f51bc87128e087da44b53504d062d95a777321234b"
+    },
+    "companion/F50Pro/Placement.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "669fe1372ba0de90b1079831d2667fd65eb47018676cb5cc94793f5dc8987f31"
+    },
+    "companion/F50Pro/README.md": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "dc0f9c3dcc336b14c7b538e6b62f55704cf781a344fc186a3ff2503369beba08"
+    },
+    "companion/F50Pro/Transport.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "6218e1a5e2d1970c29c1f0b080d1a7e65b0aae06b4b2f3be91a512cb2fa1f91b"
+    },
+    "companion/F50Pro/WebPanel.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "b005d6eaee44992dfc3d5d71b86a47541c3b423ae788d635f2b1253468eabaac"
+    },
+    "companion/F50Pro/bar-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "2292c083bb3c9a749b038632fe6412771c0bcab3e560ab33f1f9c0e90bbc265c"
+    },
+    "companion/F50Pro/build.sh": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "bb7dc8e732323536fe0e65e2e8ae230eebee8042991ed2b4eeee01e7a24c30fb"
+    },
+    "companion/F50Pro/clashtun-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "f0f61c8fea0a6f90da4f7a60b58b78b35fbe756dc9e1a6b47a87fa3d42a4c0a4"
+    },
+    "companion/F50Pro/icon.swift": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "ca65f9a3f7ff368ecf3e0563f773e8ccd55bd02c30c847c1b49d06d44ac70788"
+    },
+    "companion/F50Pro/install-launch-agent.sh": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "11aae79711244d7a705b33c690b2e90301c4628a392f1b3e6924d3373b20a6ba"
+    },
+    "companion/F50Pro/lifecycle-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "e9ff05413c52d4cbbcd1e029bcc398e2c535e0d4e8db23bf04ecd536bc81e034"
+    },
+    "companion/F50Pro/model-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "a5cc30a4063b7a4053db71dfff7da656fbd241503b98e4272a2764bd4535d1cd"
+    },
+    "companion/F50Pro/notify-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "fa032139aa11b773ea6b5fb182adcb5b055ecdf2c23ca9e5fd456563e83f93af"
+    },
+    "companion/F50Pro/pair-device.sh": {
+      "scope": "project additions",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "6e284865ba7dd8a7341197d12c699641488e7f62bc750b3270af340f9910d3d8"
+    },
+    "companion/F50Pro/placement-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "b2e91cde3f836bb14e48357940762e2bcc3419fe5ee2a5b7fac9ed231680c8e6"
+    },
+    "companion/F50Pro/test.sh": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "d5ad10a1909497d3afca71a821b566056bbb659e4ebe99e0394555e172b27c48"
+    },
+    "companion/F50Pro/transport-test.swift": {
+      "scope": "offline tests or synthetic data",
+      "sources": [
+        "mitnc"
+      ],
+      "sha256": "598fc7edffa2f380d908a7a3684369dbcf2b9ec8512feeaad2efdc57c37f7924"
     },
     "docs/engineering-notes.md": {
       "scope": "project additions",
@@ -590,7 +758,7 @@
       "sources": [
         "mitnc"
       ],
-      "sha256": "7a032729a2882f9d55e0c8084be83b1739db20299ee1a309cb0ceb2c6e2a3c58"
+      "sha256": "9a8a2d5e6bbeb2526d2e5859a1ee33d51276c3eaff0dd06666563b1df5685157"
     },
     "firmware/tests/test-backend.js": {
       "scope": "offline tests or synthetic data",

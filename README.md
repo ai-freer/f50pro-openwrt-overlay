@@ -65,6 +65,15 @@
 - [docs/simple-ui.md](docs/simple-ui.md) — 简洁模式设计、四卡五态、双温控、`f50app` 最小权限 rpcd 伴侣接口
 - [docs/engineering-notes.md](docs/engineering-notes.md) — 实机踩坑录（IPv6 脑裂、3G/PDP 自愈、冷启动、访客隔离、OpenClash 防套娃与离线测试）
 
+## macOS 原生状态栏伴侣（可选）
+
+仓库另附零第三方依赖的 Swift / SwiftUI 菜单栏应用，详情与配对步骤见 [companion/F50Pro/README.md](companion/F50Pro/README.md)：
+
+- **USB 插拔按需自启 + 断联 30 秒零后台退出**（基于 `launchd` `com.apple.iokit.matching` 事件流，平时未插入不驻留进程）
+- **四卡信号、流量、速率与双温控面板**，对接最小权限 `rpcd/f50app` 接口（7 个白名单方法）
+- **HTTPS 双指纹配对**（通过 `pair-device.sh` 将证书与指纹保存在本机 `~/.config/f50pro/`，仓库不含私有证书或网段）
+- **Clash Verge TUN 自动自愈**（仅在以太网主路由指向已配对 F50 且探测失败时重载 TUN）
+
 ## 设备侧配置与可选外挂
 
 以下配置均只保存在设备本地，未配置的可选能力会静默跳过，不会报错或主动发包探测：
