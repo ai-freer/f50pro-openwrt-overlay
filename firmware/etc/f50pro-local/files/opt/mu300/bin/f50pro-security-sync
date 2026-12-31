@@ -15,6 +15,7 @@ esac
 DEVICES_FILE="${F50PRO_DEVICES_FILE:-/etc/f50app/devices.json}"
 TS_SERVICES_FILE="${F50PRO_TS_SERVICES_FILE:-/etc/f50app/tailscale-services.json}"
 DNSMASQ_CONF="${F50PRO_DNSMASQ_CONF:-/etc/dnsmasq.conf}"
+DNSMASQ_VAR_DIR="${F50PRO_DNSMASQ_VAR_DIR:-/var/etc}"
 INIT_DIR="${F50PRO_INIT_DIR:-/etc/init.d}"
 OC_CONFIG="${F50PRO_OC_CONFIG:-/etc/config/openclash}"
 GADGET_DIR="${F50PRO_GADGET_DIR:-/sys/kernel/config/usb_gadget}"
@@ -106,6 +107,76 @@ sync_tailscale_dns() {
     fi
     if [ "$dns_changed" = "1" ] && [ -x "$INIT_DIR/dnsmasq" ]; then
         "$INIT_DIR/dnsmasq" reload 8>&- 9>&- >/dev/null 2>&1 || "$INIT_DIR/dnsmasq" restart 8>&- 9>&- >/dev/null 2>&1 || true
+    fi
+}
+
+lan_dhcpv4_expected() {
+    command -v uci >/dev/null 2>&1 || return 1
+    [ -n "$(uci -q get dhcp.lan || true)" ] || return 1
+    [ "$(uci -q get dhcp.lan.ignore || true)" != "1" ] || return 1
+    [ "$(uci -q get dhcp.lan.dhcpv4 || true)" != "disabled" ] || return 1
+    return 0
+}
+
+cleanup_stale_dnsmasq_tmp() {
+    [ -d "$DNSMASQ_VAR_DIR" ] || return 0
+    for tf in "$DNSMASQ_VAR_DIR"/dnsmasq.conf.*.[0-9]*; do
+        [ -f "$tf" ] || continue
+        tpid="${tf##*.}"
+        case "$tpid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if ! kill -0 "$tpid" 2>/dev/null; then
+            rm -f "$tf" 2>/dev/null || true
+        fi
+    done
+}
+
+lan_dhcp_runtime_healthy() {
+    if [ -d "$DNSMASQ_VAR_DIR" ]; then
+        found_conf=0
+        for cf in "$DNSMASQ_VAR_DIR"/dnsmasq.conf.*; do
+            [ -f "$cf" ] || continue
+            base_cf="${cf##*/}"
+            case "$base_cf" in
+                dnsmasq.conf.*.[0-9]*) continue ;;
+            esac
+            found_conf=1
+            grep -Eq '^dhcp-range=' "$cf" 2>/dev/null || return 1
+        done
+        [ "$found_conf" = "1" ] || return 1
+    fi
+    if [ -z "${F50PRO_DNSMASQ_VAR_DIR:-}" ] && [ -r /proc/net/udp ]; then
+        awk 'toupper($2) ~ /:0043$/ { found=1; exit } END { exit (found ? 0 : 1) }' /proc/net/udp || return 1
+    fi
+    return 0
+}
+
+verify_lan_dhcp() {
+    lan_dhcpv4_expected || return 0
+    [ "$(uci -q get dhcp.lan.force || true)" = "1" ] || return 1
+    lan_dhcp_runtime_healthy || return 1
+    return 0
+}
+
+sync_lan_dhcp() {
+    lan_dhcpv4_expected || return 0
+    dhcp_changed=0
+    if [ "$(uci -q get dhcp.lan.force || true)" != "1" ]; then
+        uci set dhcp.lan.force='1'
+        uci commit dhcp
+        dhcp_changed=1
+        log_msg "enabled dhcp.lan.force=1 to prevent cold-boot udhcpc race"
+    fi
+    cleanup_stale_dnsmasq_tmp
+    if [ "$dhcp_changed" = "1" ] || ! lan_dhcp_runtime_healthy; then
+        if [ -x "$INIT_DIR/dnsmasq" ]; then
+            "$INIT_DIR/dnsmasq" reload 8>&- 9>&- >/dev/null 2>&1 || true
+            if ! lan_dhcp_runtime_healthy; then
+                "$INIT_DIR/dnsmasq" restart 8>&- 9>&- >/dev/null 2>&1 || true
+            fi
+            log_msg "reloaded dnsmasq to ensure lan DHCPv4 range is active"
+        fi
     fi
 }
 
@@ -375,7 +446,13 @@ sync_system_services() {
             fi
         fi
 
+        if lan_dhcpv4_expected && [ "$(uci -q get dhcp.lan.force || true)" != "1" ]; then
+            uci set dhcp.lan.force='1'
+            uci commit dhcp
+            log_msg "enabled dhcp.lan.force=1 to prevent cold-boot udhcpc race"
+        fi
         sync_tailscale_dns
+        sync_lan_dhcp
         sync_tailscale_services
     fi
 }
@@ -540,6 +617,7 @@ verify_policy() {
             return 1
         fi
     fi
+    verify_lan_dhcp || return 1
     verify_tailscale_services || return 1
     for sec in $(list_ts_mac_rules); do
         actual="$(uci -q get firewall.$sec.src_mac)" || return 1
@@ -716,6 +794,9 @@ if ! read_expected; then
     exit 1
 fi
 sync_trusted_whitelist
+if ! verify_lan_dhcp; then
+    sync_lan_dhcp
+fi
 verify_policy
 rm -f "$PENDING" "$PENDING.retried"
 trap - EXIT

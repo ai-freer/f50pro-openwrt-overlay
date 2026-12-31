@@ -207,6 +207,7 @@ export F50PRO_INIT_DIR="$INIT_DIR"
 export F50PRO_OC_CONFIG="$STATE/openclash.conf"
 export F50PRO_GADGET_DIR="$GADGET_DIR"
 export F50PRO_DNSMASQ_CONF="$STATE/dnsmasq.conf"
+export F50PRO_DNSMASQ_VAR_DIR="$TMP/no_var_etc"
 export F50PRO_TS_SERVICES_FILE="$TMP/tailscale-services.json"
 export F50PRO_MAGIC_DNS_SUFFIX=""
 
@@ -387,4 +388,42 @@ printf '{broken\n' > "$TMP/tailscale-services.json"
 if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all; then exit 1; fi
 if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
 echo "PASS case 8: MagicDNS, managed service revocation, manual rule preservation, and corrupt JSON fail-closed"
-echo "ALL SECURITY HARDENING TESTS PASSED (8/8)"
+
+# Test 9: cold-boot DHCPv4 race fix (dhcp.lan.force=1, stale temp cleanup, reload->restart fallback)
+printf '{"services":[]}\n' > "$TMP/tailscale-services.json"
+mkdir -p "$STATE/var_etc"
+export F50PRO_DNSMASQ_VAR_DIR="$STATE/var_etc"
+cat >> "$STATE/uci.kv" <<'EOF'
+dhcp.lan=dhcp
+dhcp.lan.dhcpv4=server
+EOF
+printf '# truncated without dhcp-range\n' > "$STATE/var_etc/dnsmasq.conf.cfg01411c"
+printf '# orphaned dead pid temp\n' > "$STATE/var_etc/dnsmasq.conf.cfg01411c.999999"
+printf '# live pid temp\n' > "$STATE/var_etc/dnsmasq.conf.cfg01411c.$$"
+cat > "$INIT_DIR/dnsmasq" <<'EOF'
+#!/bin/sh
+echo "init:dnsmasq:${1:-}" >> "$MOCK_STATE/actions.log"
+if [ "${1:-}" = "reload" ] && [ "${MOCK_DNSMASQ_RELOAD_STALE:-0}" = "1" ]; then
+    exit 0
+fi
+printf 'dhcp-range=set:lan,192.0.2.100,192.0.2.249,255.255.255.0,12h\n' > "$F50PRO_DNSMASQ_VAR_DIR/dnsmasq.conf.cfg01411c"
+exit 0
+EOF
+chmod 755 "$INIT_DIR/dnsmasq"
+if F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify; then exit 1; fi
+: > "$STATE/actions.log"
+MOCK_DNSMASQ_RELOAD_STALE=1 F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+grep -Fqx 'dhcp.lan.force=1' "$STATE/uci.kv"
+test ! -e "$STATE/var_etc/dnsmasq.conf.cfg01411c.999999"
+test -f "$STATE/var_etc/dnsmasq.conf.cfg01411c.$$"
+rm -f "$STATE/var_etc/dnsmasq.conf.cfg01411c.$$"
+grep -Fqx 'init:dnsmasq:reload' "$STATE/actions.log"
+grep -Fqx 'init:dnsmasq:restart' "$STATE/actions.log"
+grep -Eq '^dhcp-range=' "$STATE/var_etc/dnsmasq.conf.cfg01411c"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --verify
+# Verify idempotency: second run does not reload/restart dnsmasq
+: > "$STATE/actions.log"
+F50PRO_MAGIC_DNS_SUFFIX="example-net.invalid" sh "$SCRIPT" --all
+! grep -Fq 'init:dnsmasq:' "$STATE/actions.log"
+echo "PASS case 9: cold-boot DHCPv4 race fix, stale temp cleanup, reload->restart fallback, and idempotency"
+echo "ALL SECURITY HARDENING TESTS PASSED (9/9)"
